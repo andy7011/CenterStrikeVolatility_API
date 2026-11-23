@@ -4,3 +4,5 @@ __pycache__/
 *$py.class
 graph_state*.json
 MyQuoteRobot_Config.py
+# Generated CA bundle: certifi + Russian Trusted Root CA (built automatically)
+infrastructure/certs/combined_ca.pem
