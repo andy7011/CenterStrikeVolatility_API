@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="GigaCodeAgentSettings">
+    <option name="autoApprovedCommands">
+      <list>
+        <Execute>
+          <option name="pattern" value="Set-Location &quot;C:\Users\шадрин\PycharmProjects\CenterStrikeVolatility_API\FinLabPy\Plot\LightweightCharts\Examples&quot;" />
+        </Execute>
+        <Execute>
+          <option name="pattern" value="$env:PYTHONPATH=C:UsersшадринPycharmProjectsCenterStrikeVolatility_API" />
+        </Execute>
+      </list>
+    </option>
+  </component>
+</project>
