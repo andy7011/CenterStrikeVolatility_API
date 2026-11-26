@@ -1191,6 +1191,8 @@ class QuoterEngine:
         # Profit последней успешной пары — для поджатия таргет-цен в Auto
         self.last_pair_profit = None
         self.last_pair_mode = None
+        # Время последнего обновления панели таргетов в состоянии ожидания
+        self._last_panel_time = 0.0
 
     def say(self, text): msg_queue.put(('msg', str(text)))
     def set_led(self, color): msg_queue.put(('led', color))
@@ -1233,6 +1235,26 @@ class QuoterEngine:
         update_diff_spread(m_sell, dataname_sell, m_buy, dataname_buy,
                            self.legs)   # store=True — свежий last_valid
 
+    def refresh_targets_panel(self, min_interval=0.9):
+        """Пересчитать и показать таргет-цены БЕЗ выставления заявок.
+        Нужен в состояниях ожидания Auto (Waiting, ожидание применения режима,
+        исчерпанные циклы), где run_pair() не вызывается: иначе панель
+        SELL/BUY замирала на последних значениях, хотя котировки меняются.
+        emit_panel только публикует снимок в GUI — заявки не трогаются.
+        min_interval — не чаще одного пересчёта в N секунд (ветка ожидания
+        применения режима крутится с шагом 0.2 с)."""
+        now = monotonic()
+        if now - self._last_panel_time < min_interval:
+            return
+        self._last_panel_time = now
+        try:
+            tg = self.compute_targets()
+        except Exception as e:
+            logger.warning(f'Предрасчёт таргетов пропущен: {e}')
+            return
+        if tg is not None:
+            self.emit_panel(tg)
+
     def wait_signal(self):
         """Ожидание выхода из промежуточной зоны Auto (Waiting): пока Diff.theor
         и Diff.spread между Profit open и Profit close, заявки не выставляются.
@@ -1246,8 +1268,10 @@ class QuoterEngine:
         self.set_led('yellow')    # Waiting: движок работает, заявки не выставляются
         self.say('Auto: Waiting — Diff.theor и Diff.spread между Profit open '
                  'и Profit close, ожидание')
+        self.refresh_targets_panel()   # сразу показать текущие цели
         while running and auto_waiting():
             self.refresh_signal_values()
+            self.refresh_targets_panel()   # цели следуют за котировками
             sleep(1)
         if not running or auto_waiting():
             return
@@ -1272,6 +1296,7 @@ class QuoterEngine:
         self.set_led('yellow')
         self.say(f'Auto: исполнено {self.counter} из {lot_count} пар — '
                  f'ожидание смены сигнала')
+        self.refresh_targets_panel()   # сразу показать текущие цели
         while running and self.counter >= lot_count:
             if auto_waiting():
                 self.wait_signal()   # счётчик обнулит set_mode при сработке условия
@@ -1279,6 +1304,7 @@ class QuoterEngine:
             if active_mode(None) != 'Auto':
                 return
             self.refresh_signal_values()
+            self.refresh_targets_panel()   # цели следуют за котировками
             sleep(1)
 
     def cleanup(self):
@@ -1479,6 +1505,7 @@ class QuoterEngine:
                     # Значения освежаем, чтобы сработка/возврат в Waiting
                     # не потерялись, если GUI задержится.
                     self.refresh_signal_values()
+                    self.refresh_targets_panel()   # цели следуют за котировками
                     sleep(0.2)
                     continue
                 if self.counter >= lot_count:
