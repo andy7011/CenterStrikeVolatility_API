@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-01MyQuoter.py — котировщик опционной пары (Opener) на FinamPy + FinLabPy + Alor.
+MyQuoter.py — котировщик опционной пары (Opener) на FinamPy + FinLabPy + Alor.
 
 Схема работы:
 1. Первоначально выставляются ОБЕ лимитные заявки — на продажу и на покупку.
@@ -35,6 +35,10 @@
    промежуточные значения — Waiting: жёлтый светодиод, заявки не
    выставляются, движок ждёт сработки условия и из Waiting возвращается
    в торговлю, не завершаясь.
+7. Лимит гарантийного обеспечения (GM,%): при превышении limit_gm
+   запрещены заявки, увеличивающие абсолютное значение позиции по опциону
+   (разрешаются только сокращающие её) — с уведомлением в окне сообщений.
+   Текущий GM считается из _account_data (данные стрима _on_account_info).
 """
 
 # OpenBLAS/OpenMP: по одному потоку на процесс. Иначе numpy резервирует
@@ -108,15 +112,17 @@ expected_profit_close = -1.0  # профит режима Close, п.п. вола
 expected_profit = expected_profit_open  # активный профит (по радиокнопке Open/Close)
 select_profit = 1.0     # Sel.profit: значение из Spinbox рядом с базовым активом
 lot_count = 1           # число циклов пар
+limit_gm = 50.0         # лимит гарантийного обеспечения (GM), %: при превышении
+                        # запрещены заявки, увеличивающие абсолютную позицию по опционам
 basket_size = 1         # лотов в каждой заявке
 timeout = 1             # пауза цикла, сек
 indent = 0              # сдвиг лимитной цены в шагах цены (продажа: '-', покупка: '+')
-theor_flag_open = False   # флаг Theor режима Open
-theor_flag_close = False  # флаг Theor режима Close
+theor_flag_open = True    # флаг Theor режима Open (по умолчанию включён)
+theor_flag_close = True   # флаг Theor режима Close (по умолчанию включён)
 theor_flag = theor_flag_open  # активный флаг Theor (по радиокнопке Open/Close)
 # --- флаг источника разницы для таргет-цен (Th/Sp, взаимоисключающие) ---
-spread_flag_open = False  # галка Sp режима Open: правило «не хуже середины спреда»
-spread_flag_close = False  # галка Sp режима Close
+spread_flag_open = True   # галка Sp режима Open: правило «не хуже середины спреда»
+spread_flag_close = True  # галка Sp режима Close
 spread_flag = spread_flag_open  # активный флаг Sp (по радиокнопке Open/Close)
 # --- Diff.spread: разница IV середин спреда ask/bid (п.п. IV) ---
 # Середина — среднее IV сторон ((ask_iv + bid_iv) / 2). Если собственная
@@ -832,6 +838,53 @@ def positions_quantity(dataname):
                 return 0
     return 0
 
+
+def current_gm():
+    """Текущее гарантийное обеспечение GM, % — из хранилища _account_data[0].
+    Данные аккаунта обновляются в стрим-потоке _on_account_info."""
+    data = _account_data[0]
+    equity = data.get('equity') or 0.0
+    margin = data.get('margin') or {}
+
+    # GM: для FORTS берём готовый процент из cash['RUB']['GM'],
+    # иначе считаем из обеспечения (money_reserved / maintenance_margin) к Equity
+    cash_rub = (data.get('cash') or {}).get('RUB') or {}
+    gm = cash_rub.get('GM')
+    if gm is None:
+        go = margin.get('money_reserved') or margin.get('maintenance_margin') or 0.0
+        gm = (go / equity) * 100 if equity else 0.0
+    return gm
+
+
+# Ограничение частоты уведомлений о запрете заявок по GM: движок опрашивает
+# исполнения/переквоты часто, и без этого окно сообщений забивалось бы копиями.
+_gm_block_notice_at = {}
+GM_BLOCK_NOTICE_INTERVAL = 5.0  # сек между повторами уведомления по одному опциону
+
+
+def gm_blocks_order(side_dir, dataname, quantity):
+    """True — заявку выставлять нельзя: GM выше limit_gm, а заявка
+    увеличивает абсолютное значение позиции по опциону. При превышении лимита
+    разрешаются только заявки, сокращающие абсолютную позицию."""
+    gm = current_gm()
+    if gm <= limit_gm:
+        return False
+    pos = positions_quantity(dataname)
+    delta = quantity if side_dir == side.SIDE_BUY else -quantity
+    if abs(pos + delta) <= abs(pos):
+        return False   # сокращение позиции — заявка разрешена
+    now = monotonic()
+    ticker = dataname.split('.')[-1]
+    if now - _gm_block_notice_at.get(ticker, 0.0) < GM_BLOCK_NOTICE_INTERVAL:
+        return True
+    _gm_block_notice_at[ticker] = now
+    msg_queue.put(('msg',
+                   f'Заявка {_side_name(side_dir)} {ticker} x{quantity} запрещена: '
+                   f'GM {gm:.1f}% выше лимита {limit_gm:g}% — разрешены только '
+                   f'заявки, сокращающие абсолютное значение позиции'))
+    return True
+
+
 class Entry:
     """Позиция в инвентаре FIFO: количество (со знаком) и значение (цена/IV)."""
     __slots__ = ('quantity', 'price')
@@ -1446,6 +1499,8 @@ class QuoterEngine:
         need = qty - placed_total
         if need <= 0:
             return None
+        if gm_blocks_order(leg['side'], leg['dataname'], need):
+            return None
         new_id = place_order(leg['side'], leg['symbol'], need, limit_price)
         if new_id is None:
             self.set_led('red')
@@ -1690,6 +1745,9 @@ class QuoterEngine:
             if not running:
                 break
             if need <= 0:
+                sleep(poll_step)
+                continue
+            if gm_blocks_order(lag_leg['side'], lag_leg['dataname'], need):
                 sleep(poll_step)
                 continue
             new_id = place_order(lag_leg['side'], lag_leg['symbol'], need, limit_price)
@@ -2330,6 +2388,18 @@ def selected_lot_count(app):
         pass
 
 
+def selected_limit_gm(app):
+    """Применить лимит гарантийного обеспечения (GM) из спинбокса."""
+    global limit_gm
+    try:
+        value = int(app.spinbox_limit_gm_var.get())
+    except ValueError:
+        return
+    limit_gm = max(1, min(100, value))
+    app.spinbox_limit_gm_var.set(str(int(limit_gm)))
+    app.add_message(f'Лимит GM: {limit_gm:g}% (факт {current_gm():.1f}%)')
+
+
 def selected_basket_size(app):
     global basket_size
     try:
@@ -2586,9 +2656,18 @@ class App:
         frame_lot.pack(fill=tk.X)
         tk.Label(frame_lot, text='Число циклов:').pack(side=tk.LEFT)
         self.spinbox_lot_count = tk.Spinbox(frame_lot, from_=1, to=100, increment=1,
-                                            textvariable=self.spinbox_lot_count_var, width=6,
+                                            textvariable=self.spinbox_lot_count_var, width=4,
                                             command=lambda: selected_lot_count(self))
         self.spinbox_lot_count.pack(side=tk.LEFT)
+        # Лимит гарантийного обеспечения (GM) — на одной линии с числом циклов
+        tk.Label(frame_lot, text='GM,%:').pack(side=tk.LEFT, padx=(6, 1))
+        self.spinbox_limit_gm_var = tk.StringVar(value=str(int(limit_gm)))
+        self.spinbox_limit_gm = tk.Spinbox(frame_lot, from_=1, to=100, increment=1,
+                                           textvariable=self.spinbox_limit_gm_var, width=4,
+                                           command=lambda: selected_limit_gm(self))
+        self.spinbox_limit_gm.pack(side=tk.LEFT)
+        self.spinbox_limit_gm.bind('<Return>', lambda event: selected_limit_gm(self))
+        self.spinbox_limit_gm.bind('<FocusOut>', lambda event: selected_limit_gm(self))
 
         # Размер заявки
         self.spinbox_basket_size_var = tk.StringVar(value=str(basket_size))
@@ -2596,7 +2675,7 @@ class App:
         frame_basket.pack(fill=tk.X)
         tk.Label(frame_basket, text='Лотов в заявке:').pack(side=tk.LEFT)
         self.spinbox_basket_size = tk.Spinbox(frame_basket, from_=1, to=100, increment=1,
-                                              textvariable=self.spinbox_basket_size_var, width=6,
+                                              textvariable=self.spinbox_basket_size_var, width=5,
                                               command=lambda: selected_basket_size(self))
         self.spinbox_basket_size.pack(side=tk.LEFT)
 
@@ -2606,7 +2685,7 @@ class App:
         frame_timeout.pack(fill=tk.X)
         tk.Label(frame_timeout, text='Timeout, сек:').pack(side=tk.LEFT)
         self.spinbox_timeout = tk.Spinbox(frame_timeout, from_=1, to=60, increment=1,
-                                          textvariable=self.spinbox_timeout_var, width=6,
+                                          textvariable=self.spinbox_timeout_var, width=5,
                                           command=lambda: selected_timeout(self))
         self.spinbox_timeout.pack(side=tk.LEFT)
 
@@ -2616,7 +2695,7 @@ class App:
         frame_indent.pack(fill=tk.X)
         tk.Label(frame_indent, text='Indent, шагов:').pack(side=tk.LEFT)
         self.spinbox_indent = tk.Spinbox(frame_indent, from_=0, to=20, increment=1,
-                                         textvariable=self.spinbox_indent_var, width=6,
+                                         textvariable=self.spinbox_indent_var, width=5,
                                          command=lambda: selected_indent(self))
         self.spinbox_indent.pack(side=tk.LEFT)
 
@@ -2726,6 +2805,7 @@ class App:
         selected_indent(self)
         selected_basket_size(self)
         selected_lot_count(self)
+        selected_limit_gm(self)
         engine = QuoterEngine(build_legs())
         self.quoter_thread = Thread(target=engine.run, name='QuoterThread', daemon=True)
         self.quoter_thread.start()
