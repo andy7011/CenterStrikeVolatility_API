@@ -46,7 +46,7 @@ def load_trades_from_csv(path):
     # )
     return n_total
 
-def calculate_open_data_open_price_open_iv(sec_code, net_pos):
+def calculate_open_data_open_price_open_iv(sec_code, net_pos, df=None):
     # print(f"Вычисление данных для инструмента {sec_code} с позицией {net_pos}")
     """
     Вычисляет дату открытия позиции, цену и волатильность для заданного инструмента,
@@ -54,12 +54,18 @@ def calculate_open_data_open_price_open_iv(sec_code, net_pos):
 
     :param sec_code: Код инструмента
     :param net_pos: Текущая позиция (отрицательная для короткой позиции)
+    :param df: Готовый журнал сделок (например, кэш CSV + свежие сделки из потока).
+               Если None, читается Finam_Stream_Trades_ALL.csv
     :return: tuple(OpenDateTime, OpenPrice, OpenIV)
     """
 
     try:
-        # Чтение CSV файла
-        df = pd.read_csv(os.path.join(DATA_DIR_FINAM, "Finam_Stream_Trades_ALL.csv"), encoding='utf-8', delimiter=';')
+        # Журнал сделок: переданный DataFrame (CSV + свежие сделки) или CSV с диска
+        if df is None:
+            df = pd.read_csv(os.path.join(DATA_DIR_FINAM, "Finam_Stream_Trades_ALL.csv"),
+                             encoding='utf-8', delimiter=';')
+        else:
+            df = df.copy()
 
         # # Одноразовая загрузка архивной истории сделок из архива CSV в память
         # load_trades_from_csv(os.path.join(DATA_DIR_FINAM, "Finam_Stream_Trades_ALL.csv"))
@@ -75,9 +81,14 @@ def calculate_open_data_open_price_open_iv(sec_code, net_pos):
         # Преобразование datetime
         instrument_trades_df['datetime'] = pd.to_datetime(instrument_trades_df['datetime'], format='%d.%m.%Y %H:%M:%S')
 
-        # Сортировка по дате
-        instrument_trades_df = instrument_trades_df.sort_values('datetime', ascending=False)  # обратный порядок
-        # instrument_trades_df = instrument_trades_df.sort_values('datetime')
+        # Сортировка по дате; trade_id — для детерминированного порядка
+        # сделок с одинаковым временем
+        if 'trade_id' in instrument_trades_df.columns:
+            instrument_trades_df['trade_id'] = instrument_trades_df['trade_id'].astype(str)
+            instrument_trades_df = instrument_trades_df.sort_values(
+                ['datetime', 'trade_id'], ascending=False)
+        else:
+            instrument_trades_df = instrument_trades_df.sort_values('datetime', ascending=False)
 
         # Применяем изменение знака для объема при продаже (умножаем объем сделки на -1)
         instrument_trades_df.loc[instrument_trades_df['operation'] == 'Продажа', 'volume'] *= -1

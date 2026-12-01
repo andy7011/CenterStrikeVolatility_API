@@ -39,6 +39,13 @@ MyQuoter.py — котировщик опционной пары (Opener) на F
    запрещены заявки, увеличивающие абсолютное значение позиции по опциону
    (разрешаются только сокращающие её) — с уведомлением в окне сообщений.
    Текущий GM считается из _account_data (данные стрима _on_account_info).
+8. Diff.eff.position — разница эффективных IV ног (eff_iv). eff_iv считается
+   по FIFO оставшихся лотов: стартовая позиция — клиринговая (Qвх, IV
+   клиринга), сделки текущей сессии закрывают самые старые лоты, остаток
+   открывает новый лот. Итоговая IV — средневзвешенная IV оставшихся лотов.
+   Для отсутствующей в портфеле ноги берётся IV теоретической цены, поэтому
+   Diff.eff.position доступен и до открытия позиции. Значение обновляется
+   после каждой сделки.
 """
 
 # OpenBLAS/OpenMP: по одному потоку на процесс. Иначе numpy резервирует
@@ -59,13 +66,14 @@ import pandas as pd
 from collections import deque
 from threading import Thread, Lock
 import re
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from queue import Empty, Queue
 from time import sleep, monotonic
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import tkinter as tk
+from scipy.optimize import brentq
 from scipy.stats import norm
 from tkinter import ttk
 from google.type.decimal_pb2 import Decimal
@@ -81,6 +89,7 @@ from FinamPy.grpc.orders_service_pb2 import (Order, OrderState, OrderType,
 import FinamPy.grpc.side_pb2 as side
 
 from FinLabPy.Schedule.MOEX import Futures  # Расписание торгов срочного рынка
+from infrastructure.api_utils import get_session
 from moex_api import get_option_board, get_option_expirations
 from app.supported_base_asset import MAP
 from calculate_open_data_price_iv import calculate_open_data_open_price_open_iv
@@ -91,6 +100,10 @@ from calculate_open_data_price_iv import calculate_open_data_open_price_open_iv
 CALL = 'C'
 PUT = 'P'
 r = 0  # безрисковая ставка
+MSK = ZoneInfo('Europe/Moscow')
+ISS = 'https://iss.moex.com/iss'
+CLEARING_TIME = time(23, 50)  # клиринговая сессия mark-to-market в ЕТС
+EFF_IV_ZERO_TTL = 15.0  # сек: сколько держать последнюю eff_iv при Q=0
 
 BUY_NUM = 1   # числовое значение направления покупки в _on_order
 SELL_NUM = 2  # числовое значение направления продажи в _on_order
@@ -409,6 +422,9 @@ def _on_trade(trade):
     entry['last_timestamp'] = trade.timestamp
 
     _register_trade(trade, size, price)
+    # Diff.eff.position пересчитываем сразу после каждой сделки, не дожидаясь
+    # планового обновления панели
+    msg_queue.put(('refresh_eff', None))
 
 
 def fill_info(order_id):
@@ -968,9 +984,17 @@ def refresh_trades():
 
 
 def get_trades_df():
-    """DataFrame активных сделок: содержимое CSV + свежие сделки из потока."""
+    """DataFrame сделок: содержимое CSV + свежие сделки из потока."""
     with _trades_lock:
-        return _trades_df_cache.copy()
+        df = _trades_df_cache.copy()
+        if _stream_trades:
+            known = set(df['trade_id'].astype(str)) if 'trade_id' in df.columns else set()
+            fresh = [r for r in _stream_trades if str(r['trade_id']) not in known]
+            if fresh:
+                extra = _normalize_trades_df(pd.DataFrame(fresh, columns=TRADES_COLUMNS))
+                if not extra.empty:
+                    df = pd.concat([df, extra], ignore_index=True)
+    return df
 
 
 def get_trades_all_df():
@@ -978,16 +1002,370 @@ def get_trades_all_df():
     return get_trades_df()
 
 
-def open_iv_safe(dataname, pos):
-    """IV открытой позиции по опциону или 0, если позиции нет.
-    Знак pos передаётся как есть: отрицательная позиция — шорт, FIFO учитывает это."""
-    if not pos:
-        return 0
+# ----------------------------------------------------------------------------
+# Эффективная IV позиции (FIFO: клиринговый лот + сделки текущей сессии)
+# ----------------------------------------------------------------------------
+_settlement_cache = {}  # ticker -> (expires_at, settle_date, settle_price)
+_underlying_settle_cache = {}  # (ticker, date) -> цена клиринга базового актива
+_eff_iv_source = {}  # dataname -> (источник, детали) eff_iv
+_eff_iv_cache = {}  # dataname -> (monotonic, eff_iv) последняя валидная
+_pos_log = {}  # dataname -> последняя залогированная позиция
+
+
+def _note_position(dataname, pos):
+    # Записать позицию при её изменении (диагностика в логе)
+    if _pos_log.get(dataname) != pos:
+        _pos_log[dataname] = pos
+        logger.info(f'позиция {dataname}: {pos:g}')
+
+
+def _note_eff_source(dataname, source, details=''):
+    """Записать eff_iv при смене источника или деталей (диагностика)."""
+    key = (source, details)
+    if _eff_iv_source.get(dataname) != key:
+        _eff_iv_source[dataname] = key
+        logger.info(f'eff_iv {dataname}: источник {source}{details}')
+
+
+def _cache_eff_iv(dataname, iv):
+    """Запомнить последнюю валидную eff_iv ноги."""
+    if iv and iv > 0:
+        _eff_iv_cache[dataname] = (monotonic(), float(iv))
+
+
+def _cached_eff_iv(dataname):
+    """Последняя валидная eff_iv, если она ещё не устарела."""
+    item = _eff_iv_cache.get(dataname)
+    if item is not None and monotonic() - item[0] <= EFF_IV_ZERO_TTL:
+        return item[1]
+    return None
+
+
+def _get_json(url, params, timeout=15):
+    """GET-запрос к MOEX ISS с таймаутом."""
+    response = get_session().get(url, params=params, timeout=timeout)
+    response.raise_for_status()
+    return response.json()
+
+
+def _iss_history(url, columns, params):
+    """Последняя страница истории MOEX ISS (ISS отдаёт её страницами по 100)."""
+    request_params = {
+        'iss.meta': 'off',
+        'iss.only': 'history,history.cursor',
+        f'history.columns': columns,
+        **params,
+    }
+    response = _get_json(url, request_params)
+    data = response['history']
+    rows = [dict(zip(data['columns'], row)) for row in data['data']]
+
+    cursor = response.get('history.cursor', {}).get('data', [[0, 0, 100]])[0]
+    total, page_size = int(cursor[1]), int(cursor[2])
+    if total > page_size:  # нужны последние строки, а не первая страница
+        request_params['start'] = max(0, total - page_size)
+        response = _get_json(url, request_params)
+        data = response['history']
+        rows = [dict(zip(data['columns'], row)) for row in data['data']]
+    return rows
+
+
+def _last_settlement(secid, market, now=None):
+    """Дата и расчётная цена последнего завершённого клиринга."""
+    now = (now or datetime.now(MSK)).astimezone(MSK)
+    last_day = now.date() if now.time() >= CLEARING_TIME else now.date() - timedelta(days=1)
+    url = f'{ISS}/history/engines/futures/markets/{market}/securities/{secid}.json'
+    rows = _iss_history(url, 'TRADEDATE,SETTLEPRICE', {
+        'from': (last_day - timedelta(days=365)).isoformat(),
+        'till': last_day.isoformat(),
+    })
+    rows = [
+        row for row in rows
+        if row.get('SETTLEPRICE') not in (None, '')
+        and date.fromisoformat(row['TRADEDATE']) <= last_day
+    ]
+    if not rows:
+        raise LookupError(f'Нет расчётной цены для {secid} ({market})')
+    row = max(rows, key=lambda item: item['TRADEDATE'])
+    return date.fromisoformat(row['TRADEDATE']), float(row['SETTLEPRICE'])
+
+
+def settlement_info(ticker):
+    """Дата и цена последнего клиринга; кэш до следующего клиринга (23:50)."""
+    now = datetime.now(MSK)
+    cached = _settlement_cache.get(ticker)
+    if cached is not None and cached[0] > now:
+        return cached[1], cached[2]
+    try:
+        settle_date, settle_price = _last_settlement(ticker, 'options', now)
+    except Exception as e:
+        logger.warning(f'Не удалось получить расчётную цену {ticker}: {e}')
+        _settlement_cache[ticker] = (now + timedelta(minutes=5), None, None)
+        return None, None
+    clear_today = datetime.combine(now.date(), CLEARING_TIME, tzinfo=MSK)
+    expires = clear_today if now < clear_today else clear_today + timedelta(days=1)
+    _settlement_cache[ticker] = (expires, settle_date, settle_price)
+    return settle_date, settle_price
+
+
+def underlying_settlement(base_ticker, target_date):
+    """Цена клиринга базового актива на дату клиринга опциона."""
+    if not base_ticker:
+        return None
+    base_ticker = str(base_ticker).split('@')[0]
+    key = (base_ticker, target_date)
+    if key in _underlying_settle_cache:
+        return _underlying_settle_cache[key]
+    try:
+        now = datetime.combine(target_date, time(23, 55), tzinfo=MSK)
+        settle_date, settle_price = _last_settlement(base_ticker, 'forts', now)
+        price = settle_price if settle_date == target_date else None
+    except Exception as e:
+        logger.warning(f'Не удалось получить цену клиринга БА {base_ticker} на {target_date}: {e}')
+        price = None
+    _underlying_settle_cache[key] = price
+    return price
+
+
+def clearing_iv(dataname, settle_date, settle_price):
+    """IV опциона по цене клиринга на момент клиринга."""
+    if not settle_price or settle_price <= 0:
+        return None
+    info = options_data[dataname]
+    K = float(info['strikePrice'])
+    exp_dt = _parse_expiration(info['endExpiration'])
+    days = (exp_dt.date() - settle_date).days
+    T = max(days / 365, 1 / (365 * 24 * 3600))
+    opt_type = CALL if info['optionSide'] == 'Call' else PUT
+    S = underlying_settlement(info.get('base_asset_ticker'), settle_date)
+    if not S:
+        # Нет цены клиринга БА — честно уходим в fallback, чтобы не
+        # подмешивать текущую S и не получать «плавающую» eff_iv
+        return None
+    sigma0 = float(info.get('volatility') or 50.0) / 100
+    try:
+        iv = (newton_vol_call if opt_type == CALL else newton_vol_put)(
+            S, K, T, settle_price, r, sigma0)
+    except Exception:
+        return None
+    return iv * 100 if iv and iv > 0 else None
+
+
+def session_trades(ticker, cutoff):
+    """Сделки текущей торговой сессии по тикеру (после последнего клиринга)."""
+    df = get_trades_df()
+    if df.empty or 'ticker' not in df.columns:
+        return []
+    df = df[df['ticker'] == ticker].copy()
+    if df.empty:
+        return []
+    df = df[df['datetime'] > cutoff]
+    if 'trade_id' in df.columns:
+        df['trade_id'] = df['trade_id'].astype(str)
+        df = df.sort_values(['datetime', 'trade_id'])
+    else:
+        df = df.sort_values('datetime')
+    trades = []
+    for _, row in df.iterrows():
+        try:
+            quantity = float(row['volume'])
+            price = float(row['price'])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(quantity) or not math.isfinite(price):
+            continue
+        if row['operation'] == 'Продажа':
+            quantity = -quantity
+        try:
+            volatility = float(row['volatility'])
+        except (TypeError, ValueError):
+            volatility = 0.0
+        if not math.isfinite(volatility) or volatility <= 0:
+            volatility = 0.0
+        trades.append({'quantity': quantity, 'price': price, 'volatility': volatility})
+    return trades
+
+
+def theoretical_iv(dataname):
+    """IV теоретической цены отсутствующей в портфеле ноги."""
+    try:
+        m = leg_market(dataname)
+        if m is not None and m[4] and m[4] > 0:
+            return float(m[4])
+    except Exception:
+        pass
+    try:
+        return float(options_data[dataname]['volatility'])
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def journal_iv(dataname, pos, qty_in=None):
+    """IV позиции, открытой в текущей сессии, по журналу сделок."""
     ticker = dataname.split('.')[1]
     try:
-        return float(calculate_open_data_open_price_open_iv(ticker, pos)[2])
-    except (IndexError, TypeError, ValueError):
-        return 0
+        open_dt, open_price, iv = calculate_open_data_open_price_open_iv(
+            ticker, pos, df=get_trades_df())
+        if iv and iv > 0:
+            details = f', Q={pos:g}, OpenIV={iv:.2f}'
+            if qty_in is not None:
+                details += f', Qвх={qty_in:g}'
+            if open_dt is not None:
+                details += f', OpenDate={open_dt}'
+            if open_price is not None:
+                details += f', OpenPrice={open_price:g}'
+            _note_eff_source(dataname, 'journal', details)
+            _cache_eff_iv(dataname, iv)
+            return float(iv)
+    except Exception as e:
+        logger.warning(f'Не удалось вычислить OpenIV для {ticker}: {e}')
+    _note_eff_source(dataname, 'theoretical (journal failed)', f', Q={pos:g}')
+    return theoretical_iv(dataname)
+
+
+def _trade_iv(dataname, trade, iv_clr=None):
+    """IV сделки из журнала; при отсутствии — клиринговая или текущая."""
+    iv = trade['volatility']
+    if iv and iv > 0:
+        return iv
+    if iv_clr is not None and iv_clr > 0:
+        return iv_clr
+    try:
+        iv = leg_iv(dataname, trade['price'])
+        return float(iv) if iv and iv > 0 else theoretical_iv(dataname)
+    except Exception:
+        return theoretical_iv(dataname)
+
+
+def fifo_remaining_iv(dataname, qty_in, iv_clr, trades, pos):
+    """IV оставшихся лотов по FIFO.
+
+    Стартовая позиция — клиринговая (qty_in, iv_clr). Сделки текущей сессии
+    закрывают самые старые лоты; если сделка больше позиции, остаток
+    открывает новый лот в противоположную сторону. В конце IV оставшихся
+    лотов усредняется по их количеству.
+
+    :return: (eff_iv, lots) или (None, lots) при расхождении с pos.
+    """
+    lots = deque()
+    if qty_in and iv_clr is not None and iv_clr > 0:
+        lots.append({'quantity': qty_in, 'iv': iv_clr,
+                     'price': None, 'source': 'clearing'})
+    for trade in trades:
+        q = trade['quantity']
+        if not q:
+            continue
+        # Сделка противоположна текущей позиции — закрываем старые лоты.
+        while q and lots and (lots[0]['quantity'] > 0) != (q > 0):
+            lot = lots[0]
+            closed = min(abs(q), abs(lot['quantity']))
+            if lot['quantity'] > 0:
+                lot['quantity'] -= closed
+                q += closed
+            else:
+                lot['quantity'] += closed
+                q -= closed
+            if abs(lot['quantity']) < 1e-9:
+                lots.popleft()
+        # Остаток сделки открывает новый лот (добавление или переворот).
+        if abs(q) > 1e-9:
+            lots.append({'quantity': q,
+                         'iv': _trade_iv(dataname, trade, iv_clr),
+                         'price': trade['price'], 'source': 'trade'})
+    total = sum(lot['quantity'] for lot in lots)
+    if abs(total) < 1e-9 or abs(total - pos) > 1e-6:
+        return None, lots
+    numerator = sum(lot['quantity'] * lot['iv'] for lot in lots)
+    eff_iv = numerator / total
+    return (eff_iv if eff_iv > 0 else None), lots
+
+
+def _lots_details(lots):
+    """Краткое описание оставшихся лотов для лога."""
+    parts = []
+    for lot in lots:
+        price = f" @{lot['price']:g}" if lot['price'] is not None else ''
+        parts.append(f"{lot['quantity']:g}×{lot['iv']:.2f}{price} ({lot['source']})")
+    return ', '.join(parts)
+
+
+def effective_iv_safe(dataname, pos):
+    """Эффективная IV ноги по FIFO оставшихся лотов.
+
+    - позиция отсутствует -> последняя валидная eff_iv (кратко) или IV
+      теоретической цены;
+    - есть позиция -> клиринговый лот (Qвх, IVкл) + сделки текущей сессии;
+      сделки закрывают самые старые лоты, остаток открывает новый лот;
+      eff_iv = средневзвешенная IV оставшихся лотов.
+    """
+    if not dataname or dataname not in options_data:
+        return 0.0
+    if not pos:
+        cached = _cached_eff_iv(dataname)
+        if cached is not None:
+            _note_eff_source(dataname, 'cached (Q=0)', f', IV={cached:.2f}')
+            return cached
+        _note_eff_source(dataname, 'theoretical (no position)', f', Q={pos:g}')
+        return theoretical_iv(dataname)
+
+    ticker = dataname.split('.')[1]
+    settle_date, settle_price = settlement_info(ticker)
+    if settle_date is None:
+        return journal_iv(dataname, pos)
+
+    cutoff = datetime.combine(settle_date, CLEARING_TIME)  # как datetime в CSV (МСК, naive)
+    trades = session_trades(ticker, cutoff)
+    qty_in = pos - sum(trade['quantity'] for trade in trades)
+
+    iv_clr = clearing_iv(dataname, settle_date, settle_price)
+    if iv_clr is None and abs(qty_in) > 1e-9:
+        if not settle_price:
+            return journal_iv(dataname, pos, qty_in)
+        _note_eff_source(dataname, 'fallback (clearing IV is None)',
+                         f', Q={pos:g}, Qвх={qty_in:g}')
+        # Редкий fallback: пересчёт по эффективной цене текущей моделью
+        effective_price = (
+            qty_in * settle_price + sum(trade['quantity'] * trade['price'] for trade in trades)
+        ) / pos
+        try:
+            iv = leg_iv(dataname, effective_price)
+            return float(iv) if iv and iv > 0 else theoretical_iv(dataname)
+        except Exception as e:
+            logger.warning(f'Не удалось вычислить eff_iv для {dataname}: {e}')
+            return theoretical_iv(dataname)
+
+    eff_iv, lots = fifo_remaining_iv(dataname, qty_in, iv_clr, trades, pos)
+    if eff_iv is not None and eff_iv > 0:
+        _cache_eff_iv(dataname, eff_iv)
+        details = f', Q={pos:g}, Qвх={qty_in:g}, сделок={len(trades)}'
+        if iv_clr is not None:
+            details += f', Pкл={settle_price:g}, IVкл={iv_clr:.2f}'
+        details += f', лотов={len(lots)} [{_lots_details(lots)}], eff_iv={eff_iv:.2f}'
+        _note_eff_source(dataname, 'fifo', details)
+        return eff_iv
+
+    _note_eff_source(dataname, 'theoretical (fifo failed)', f', Q={pos:g}')
+    return theoretical_iv(dataname)
+
+
+def effective_position_diff():
+    """(Diff.eff.position, eff_iv sell, eff_iv buy, обе позиции реальны).
+
+    Для отсутствующей в портфеле ноги берётся IV теоретической цены, поэтому
+    Diff.eff.position можно оценить ещё до появления позиции.
+    """
+    if not dataname_sell or not dataname_buy:
+        return None, 0.0, 0.0, False
+    pos_sell = positions_quantity(dataname_sell)
+    pos_buy = positions_quantity(dataname_buy)
+    _note_position(dataname_sell, pos_sell)
+    _note_position(dataname_buy, pos_buy)
+    eff_sell = effective_iv_safe(dataname_sell, pos_sell)
+    eff_buy = effective_iv_safe(dataname_buy, pos_buy)
+    if not eff_sell or not eff_buy:
+        return None, eff_sell, eff_buy, False
+    diff = diff_iv(eff_sell, eff_buy, dataname_sell, dataname_buy)
+    return diff, eff_sell, eff_buy, bool(pos_sell and pos_buy)
 
 
 def _trade_datetime(ts):
@@ -1005,6 +1383,10 @@ def _register_trade(trade, size, price):
     try:
         symbol = next((sym for sym, o in order_dict.items()
                        if o.get('order_id') == trade.order_id), None)
+        if not symbol:
+            # Сделка может прийти раньше заявки или по заявке, которой нет
+            # в order_dict (например, ручной). В AccountTrade есть symbol.
+            symbol = getattr(trade, 'symbol', '') or ''
         ticker = symbol.split('@')[0] if symbol else ''
         dataname = next((d for d, v in options_data.items() if v['ticker'] == ticker), None)
         info = options_data.get(dataname, {})
@@ -1763,18 +2145,17 @@ class QuoterEngine:
         return False
 
     def emit_panel(self, tg):
-        pos_sell, pos_buy = positions_quantity(dataname_sell), positions_quantity(dataname_buy)
-        open_sell, open_buy = open_iv_safe(dataname_sell, pos_sell), open_iv_safe(dataname_buy, pos_buy)
-        # Разница IV открытых позиций: из IV «дальней» ноги вычитается IV «ближней»
-        # (больше страйк; при равных страйках — старше серия)
-        diff_pos = diff_iv(open_sell, open_buy, dataname_sell, dataname_buy)
+        # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
+        # берётся IV теоретической цены
+        diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
         msg_queue.put(('panel', {
             'sell': f"SELL: {tg['target_price_sell']} ({tg['target_iv_sell']:.2f}%) "
                     f"-> sec.target {tg['sec_target_sell']}",
             'buy': f"BUY: {tg['target_price_buy']} ({tg['target_iv_buy']:.2f}%) "
                    f"-> sec.target {tg['sec_target_buy']}",
             'diff_pos': diff_pos, 'diff_theor': tg['diff'],
-            'pos_real': bool(pos_sell and pos_buy and open_sell and open_buy),
+            'pos_real': pos_real,
+            'eff_sell': eff_sell, 'eff_buy': eff_buy,
             'diff_spread': tg['diff_spread'], 'diff_spread_frozen': tg['diff_spread_frozen'],
             'diff_select': tg['diff_select']}))
 
@@ -1972,17 +2353,16 @@ def _preview_targets_impl(app, verbose=False):
     diff_select = round(effective_profit(diff_theor, diff_spread, sel_mode,
                                          sel_profit, sel_th, sel_sp), 2)
 
-    pos_sell, pos_buy = positions_quantity(dataname_sell), positions_quantity(dataname_buy)
-    open_sell, open_buy = open_iv_safe(dataname_sell, pos_sell), open_iv_safe(dataname_buy, pos_buy)
-    # Разница IV открытых позиций: из IV «дальней» ноги вычитается IV «ближней»
-    # (больше страйк; при равных страйках — старше серия)
-    diff_pos = diff_iv(open_sell, open_buy, dataname_sell, dataname_buy)
+    # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
+    # берётся IV теоретической цены
+    diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
 
     msg_queue.put(('panel', {
         'sell': f"SELL: {tp_sell} ({tiv_sell:.2f}%) -> sec.target {ask_buy}",
         'buy': f"BUY: {tp_buy} ({tiv_buy:.2f}%) -> sec.target {bid_sell}",
         'diff_pos': diff_pos,
-        'pos_real': bool(pos_sell and pos_buy and open_sell and open_buy),
+        'pos_real': pos_real,
+        'eff_sell': eff_sell, 'eff_buy': eff_buy,
         'diff_theor': round(diff_theor, 2),
         'diff_spread': round(diff_spread, 2) if diff_spread is not None else None,
         'diff_spread_frozen': frozen,
@@ -2004,7 +2384,9 @@ def _preview_targets_impl(app, verbose=False):
                         f'Diff.theor {round(diff_theor, 2)} | '
                         f'Diff.spread {round(diff_spread, 2) if diff_spread is not None else "—"}'
                         + (' (заморожен)' if frozen else ''))
-        app.add_message(f'Diff.market {diff_market} | Difference pos {round(diff_pos, 2)}')
+        app.add_message(
+            f'Diff.market {diff_market} | Diff.eff.pos {round(diff_pos, 2) if diff_pos is not None else "—"} '
+            f'(eff IV sell {eff_sell:.2f}, buy {eff_buy:.2f})')
 
 
 def active_mode(app):
@@ -2029,33 +2411,26 @@ def effective_mode(app):
 
 
 def difference_position_real():
-    """Difference position по реальным открытым позициям обеих ног.
+    """Diff.eff.position по реальным открытым позициям обеих ног.
     Возвращает (значение, True) только когда по обеим ногам есть ненулевые
-    позиции и рассчитаны IV их открытия; иначе (None, False) — реального
-    значения нет и предустановку переворота делать нельзя."""
-    if not dataname_sell or not dataname_buy:
+    позиции; иначе (None, False) — реального значения нет и предустановку
+    переворота делать нельзя."""
+    diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
+    if not pos_real or diff_pos is None:
         return None, False
-    pos_sell = positions_quantity(dataname_sell)
-    pos_buy = positions_quantity(dataname_buy)
-    if not pos_sell or not pos_buy:
-        return None, False
-    open_sell = open_iv_safe(dataname_sell, pos_sell)
-    open_buy = open_iv_safe(dataname_buy, pos_buy)
-    if not open_sell or not open_buy:
-        return None, False
-    return diff_iv(open_sell, open_buy, dataname_sell, dataname_buy), True
+    return diff_pos, True
 
 
 def apply_reversal_preset(app, diff_pos=None, real_pos=False):
-    """Предустановка переворота по реальной Difference position.
+    """Предустановка переворота по реальной Diff.eff.position.
 
-    В режиме Open заранее задаём Profit close = Difference position +
-    select_profit, в режиме Close — Profit open = Difference position -
-    select_profit. Значение пересчитывается при каждом обновлении Difference
-    position (после новых сделок) и заменяет Profit противоположного режима,
-    который будет использован для таргет-цен при перевороте ног.
+    В режиме Open заранее задаём Profit close = Diff.eff.position +
+    select_profit, в режиме Close — Profit open = Diff.eff.position -
+    select_profit. Значение пересчитывается при каждом обновлении
+    Diff.eff.position (после новых сделок) и заменяет Profit противоположного
+    режима, который будет использован для таргет-цен при перевороте ног.
     diff_pos/real_pos могут быть переданы уже рассчитанными (панель движка),
-    иначе Difference position вычисляется по текущим позициям."""
+    иначе Diff.eff.position вычисляется по текущим позициям."""
     global expected_profit_open, expected_profit_close
     if diff_pos is None:
         diff_pos, real_pos = difference_position_real()
@@ -2075,7 +2450,7 @@ def apply_reversal_preset(app, diff_pos=None, real_pos=False):
         expected_profit_close = value
         app.spinbox_profit_close_var.set(f'{value:.2f}')
         app.add_message(f'Предустановка переворота (Close): Profit close = '
-                        f'Difference position {diff_pos:.2f} + Sel.profit '
+                        f'Diff.eff.position {diff_pos:.2f} + Sel.profit '
                         f'{select_profit:.1f} = {value:.2f}')
     else:
         if abs(expected_profit_open - value) < 0.005:
@@ -2083,7 +2458,7 @@ def apply_reversal_preset(app, diff_pos=None, real_pos=False):
         expected_profit_open = value
         app.spinbox_profit_open_var.set(f'{value:.2f}')
         app.add_message(f'Предустановка переворота (Open): Profit open = '
-                        f'Difference position {diff_pos:.2f} - Sel.profit '
+                        f'Diff.eff.position {diff_pos:.2f} - Sel.profit '
                         f'{select_profit:.1f} = {value:.2f}')
 
 
@@ -2332,7 +2707,7 @@ def set_mode(app, mode):
     app.add_message(f'Режим: {mode} | Профит: {expected_profit:g} | '
                     f'Theor: {theor_flag} | Spread: {spread_flag}')
     # Переворот уже произошёл — сразу пересчитываем Profit противоположного
-    # режима по реальной Difference position
+    # режима по реальной Diff.eff.position
     apply_reversal_preset(app)
 
 
@@ -2529,7 +2904,7 @@ class App:
         self.target_label_sell.pack(fill=tk.X)
         self.target_label_buy = tk.Label(frame_left, text='BUY: ', anchor='w', width=45)
         self.target_label_buy.pack(fill=tk.X)
-        self.difference_pos_label = tk.Label(frame_left, text='Diff.pos: ',
+        self.difference_pos_label = tk.Label(frame_left, text='Diff.eff.pos: ',
                                              anchor='w', width=45)
         self.difference_pos_label.pack(fill=tk.X)
         self.difference_theor_label = tk.Label(frame_left, text='Diff.theor: ',
@@ -2736,6 +3111,17 @@ class App:
     def add_message(self, text):
         msg_queue.put(('msg', str(text)))
 
+    def _refresh_eff_position(self):
+        """Пересчитать и показать Diff.eff.position (после сделки/обновления)."""
+        if not dataname_sell or not dataname_buy:
+            return
+        diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
+        if diff_pos is None:
+            return
+        self.difference_pos_label.config(
+            text=f'Diff.eff.position, % : {diff_pos:.2f}')
+        apply_reversal_preset(self, diff_pos, pos_real)
+
     def _refresh_csv(self):
         try:
             refresh_trades()
@@ -2772,11 +3158,14 @@ class App:
                 profit_mode, profit_value = value
                 (self.spinbox_profit_open_var if profit_mode == 'Open'
                  else self.spinbox_profit_close_var).set(f'{profit_value:.2f}')
+            elif kind == 'refresh_eff':
+                self._refresh_eff_position()
             elif kind == 'panel':
                 self.target_label_sell.config(text=value['sell'])
                 self.target_label_buy.config(text=value['buy'])
+                dp = value.get('diff_pos')
                 self.difference_pos_label.config(
-                    text=f'Difference position, % : {value["diff_pos"]:.2f}')
+                    text='Diff.eff.position, % : ' + (f'{dp:.2f}' if dp is not None else '—'))
                 self.difference_theor_label.config(
                     text=f'Diff.theor, % : {value["diff_theor"]:.2f}')
                 ds = value.get('diff_spread')
@@ -2784,7 +3173,7 @@ class App:
                     text='Diff.spread, % : ' + (f'{ds:.2f}' if ds is not None else '—')
                     + (' (заморожен)' if value.get('diff_spread_frozen') else ''))
                 # Предустановка переворота: Profit противоположного режима
-                # пересчитывается по свежей Difference position
+                # пересчитывается по свежей Diff.eff.position
                 apply_reversal_preset(self, value.get('diff_pos'),
                                       value.get('pos_real', False))
         self.root.after(100, self._poll_messages)
