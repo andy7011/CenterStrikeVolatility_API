@@ -156,6 +156,7 @@ radio_mode = 'Open'   # режим, выбранный радиокнопкой 
 diff_theor_current = None  # актуальный Diff.theor (обновляют GUI и движок)
 legs_swapped = False  # True — опционы продажи/покупки переставлены местами (режим Close)
 applied_mode = None   # фактически применённый режим ('Open'/'Close'), None — ещё не применялся
+initial_profit_pending = False  # True — после смены ног нужно задать стартовые Profit open/close
 
 # --- данные ---
 expiration_dates = []
@@ -2234,11 +2235,12 @@ def on_instrument_changed(app):
 
 
 def selected_sell(app):
-    global dataname_sell, dataname_guid_sell_old
+    global dataname_sell, dataname_guid_sell_old, initial_profit_pending
     ticker = app.combobox_sell.get()
     if 'SPBOPT.' + ticker == dataname_sell:
         return
     dataname_sell = 'SPBOPT.' + ticker
+    initial_profit_pending = True   # после смены ноги пересчитать стартовые Profit
     if dataname_guid_sell_old and dataname_guid_sell_old in subscriptions_dict:
         unsubscribe_instrument(dataname_guid_sell_old)
     if subscribe_instrument(dataname_sell):
@@ -2247,15 +2249,18 @@ def selected_sell(app):
         app.add_message(f'Нога SELL: {ticker}')
     on_instrument_changed(app)
     update_option_pos_labels(app)
-    preview_targets(app, verbose=True)
+    values = preview_targets(app, verbose=True)
+    if install_initial_profits(app, values):
+        preview_targets(app, verbose=False)   # таргеты уже по новым Profit
 
 
 def selected_buy(app):
-    global dataname_buy, dataname_guid_buy_old
+    global dataname_buy, dataname_guid_buy_old, initial_profit_pending
     ticker = app.combobox_buy.get()
     if 'SPBOPT.' + ticker == dataname_buy:
         return
     dataname_buy = 'SPBOPT.' + ticker
+    initial_profit_pending = True   # после смены ноги пересчитать стартовые Profit
     if dataname_guid_buy_old and dataname_guid_buy_old in subscriptions_dict:
         unsubscribe_instrument(dataname_guid_buy_old)
     if subscribe_instrument(dataname_buy):
@@ -2264,7 +2269,9 @@ def selected_buy(app):
         app.add_message(f'Нога BUY: {ticker}')
     on_instrument_changed(app)
     update_option_pos_labels(app)
-    preview_targets(app, verbose=True)
+    values = preview_targets(app, verbose=True)
+    if install_initial_profits(app, values):
+        preview_targets(app, verbose=False)   # таргеты уже по новым Profit
 
 
 def preview_targets(app, verbose=False):
@@ -2388,6 +2395,10 @@ def _preview_targets_impl(app, verbose=False):
             f'Diff.market {diff_market} | Diff.eff.pos {round(diff_pos, 2) if diff_pos is not None else "—"} '
             f'(eff IV sell {eff_sell:.2f}, buy {eff_buy:.2f})')
 
+    # Текущие Diff-величины — для стартовых Profit open/close после выбора ног
+    return {'diff_pos': diff_pos, 'diff_theor': diff_theor,
+            'diff_spread': diff_spread}
+
 
 def active_mode(app):
     """Режим, выбранный радиокнопкой: 'Open', 'Close' или 'Auto'.
@@ -2421,45 +2432,119 @@ def difference_position_real():
     return diff_pos, True
 
 
+def profit_bounds(diff_pos, diff_theor, diff_spread):
+    """Стартовые границы Profit open / Profit close по текущим Diff-величинам.
+
+    Profit open  = min(Diff.eff.position - Sel.profit, Diff.theor, Diff.spread);
+    Profit close = max(Diff.eff.position + Sel.profit, Diff.theor, Diff.spread).
+    Недоступные (None) величины в выборку не попадают. Возвращает
+    (open, close), округлённые до 0.01 и ограниченные диапазоном -20…20,
+    или None, если нет ни одной доступной величины."""
+    open_values = []
+    close_values = []
+    if diff_pos is not None:
+        open_values.append(diff_pos - select_profit)
+        close_values.append(diff_pos + select_profit)
+    for value in (diff_theor, diff_spread):
+        if value is not None:
+            open_values.append(value)
+            close_values.append(value)
+    if not open_values:
+        return None
+
+    def clamp(value):
+        return max(-20.0, min(20.0, round(value, 2)))
+
+    return clamp(min(open_values)), clamp(max(close_values))
+
+
+def install_initial_profits(app, values=None):
+    """Задать стартовые Profit open / Profit close после установки обеих ног.
+
+    values — результат предрасчёта preview_targets (diff_pos/diff_theor/
+    diff_spread); без успешного предрасчёта функция ждёт данных. Срабатывает
+    один раз на новую пару ног (initial_profit_pending), пишет значения в
+    глобальные параметры и в Spinbox. Если данных ещё нет — ожидание
+    остаётся, следующий предрасчёт повторит попытку."""
+    global expected_profit, expected_profit_open, expected_profit_close
+    global initial_profit_pending
+    if not initial_profit_pending or not dataname_sell or not dataname_buy:
+        return False
+    if values is None:
+        return False
+    diff_pos = values.get('diff_pos')
+    diff_theor = values.get('diff_theor')
+    diff_spread = values.get('diff_spread')
+    bounds = profit_bounds(diff_pos, diff_theor, diff_spread)
+    if bounds is None:
+        return False
+    new_open, new_close = bounds
+    expected_profit_open = new_open
+    expected_profit_close = new_close
+    app.spinbox_profit_open_var.set(f'{new_open:.2f}')
+    app.spinbox_profit_close_var.set(f'{new_close:.2f}')
+    # Активный Profit — из набора действующего режима (в Auto/Waiting
+    # оставляем прежний: пороги уже обновлены).
+    mode = applied_mode if applied_mode is not None else effective_mode(app)
+    if mode == 'Open':
+        expected_profit = new_open
+    elif mode == 'Close':
+        expected_profit = new_close
+    initial_profit_pending = False
+
+    def fmt(value):
+        return '—' if value is None else f'{value:.2f}'
+
+    app.add_message(
+        f'Стартовые Profit: open = {new_open:.2f}, close = {new_close:.2f} '
+        f'(Diff.eff.position {fmt(diff_pos)}, Diff.theor {fmt(diff_theor)}, '
+        f'Diff.spread {fmt(diff_spread)}, Sel.profit {select_profit:.1f})')
+    return True
+
+
 def apply_reversal_preset(app, diff_pos=None, real_pos=False):
     """Предустановка переворота по реальной Diff.eff.position.
 
-    В режиме Open заранее задаём Profit close = Diff.eff.position +
-    select_profit, в режиме Close — Profit open = Diff.eff.position -
-    select_profit. Значение пересчитывается при каждом обновлении
-    Diff.eff.position (после новых сделок) и заменяет Profit противоположного
-    режима, который будет использован для таргет-цен при перевороте ног.
-    diff_pos/real_pos могут быть переданы уже рассчитанными (панель движка),
-    иначе Diff.eff.position вычисляется по текущим позициям."""
+    В режиме Open задаём Profit close как максимум из Diff.eff.position +
+    Sel.profit, Diff.theor и Diff.spread; в режиме Close — Profit open как
+    минимум из Diff.eff.position - Sel.profit, Diff.theor и Diff.spread.
+    Значение пересчитывается при каждом обновлении Diff.eff.position (после
+    новых сделок) и заменяет Profit противоположного режима, который будет
+    использован для таргет-цен при перевороте ног. diff_pos/real_pos могут
+    быть переданы уже рассчитанными (панель движка), иначе Diff.eff.position
+    вычисляется по текущим позициям."""
     global expected_profit_open, expected_profit_close
     if diff_pos is None:
         diff_pos, real_pos = difference_position_real()
     if not real_pos or diff_pos is None:
         return
     mode = applied_mode if applied_mode is not None else effective_mode(app)
-    if mode == 'Open':
-        value = round(diff_pos + select_profit, 2)
-    elif mode == 'Close':
-        value = round(diff_pos - select_profit, 2)
-    else:
+    if mode not in ('Open', 'Close'):
         return
-    value = max(-20.0, min(20.0, value))
+    bounds = profit_bounds(diff_pos, diff_theor_current, auto_spread_value())
+    if bounds is None:
+        return
+    open_value, close_value = bounds
     if mode == 'Open':
+        value = close_value
         if abs(expected_profit_close - value) < 0.005:
             return
         expected_profit_close = value
         app.spinbox_profit_close_var.set(f'{value:.2f}')
         app.add_message(f'Предустановка переворота (Close): Profit close = '
-                        f'Diff.eff.position {diff_pos:.2f} + Sel.profit '
-                        f'{select_profit:.1f} = {value:.2f}')
+                        f'max(Diff.eff.position {diff_pos:.2f} + Sel.profit '
+                        f'{select_profit:.1f}, Diff.theor, Diff.spread) = '
+                        f'{value:.2f}')
     else:
+        value = open_value
         if abs(expected_profit_open - value) < 0.005:
             return
         expected_profit_open = value
         app.spinbox_profit_open_var.set(f'{value:.2f}')
         app.add_message(f'Предустановка переворота (Open): Profit open = '
-                        f'Diff.eff.position {diff_pos:.2f} - Sel.profit '
-                        f'{select_profit:.1f} = {value:.2f}')
+                        f'min(Diff.eff.position {diff_pos:.2f} - Sel.profit '
+                        f'{select_profit:.1f}, Diff.theor, Diff.spread) = '
+                        f'{value:.2f}')
 
 
 def auto_spread_value():
@@ -3105,7 +3190,11 @@ class App:
             # Предустановка переворота: в ручном режиме и Auto на стоянке
             # панель движка не обновляется, поэтому пересчитываем здесь
             apply_reversal_preset(self)
-            preview_targets(self, verbose=False)
+            values = preview_targets(self, verbose=False)
+            # Стартовые Profit после выбора обеих ног: если данных ещё не
+            # было, повторяем на каждом предрасчёте до успешного применения
+            if install_initial_profits(self, values):
+                preview_targets(self, verbose=False)  # таргеты по новым Profit
         self.root.after(2000, self._schedule_preview)
 
     def add_message(self, text):
@@ -3176,6 +3265,8 @@ class App:
                 # пересчитывается по свежей Diff.eff.position
                 apply_reversal_preset(self, value.get('diff_pos'),
                                       value.get('pos_real', False))
+                # Стартовые Profit после смены ног (если ещё не применились)
+                install_initial_profits(self, value)
         self.root.after(100, self._poll_messages)
 
     def start_quoter(self):
