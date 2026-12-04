@@ -61,6 +61,7 @@ import logging
 # logging.basicConfig(level=logging.WARNING)  # уровень логгирования
 import traceback
 import math
+import json
 import os
 import pandas as pd
 from collections import deque
@@ -154,6 +155,7 @@ diff_spread_frozen = False  # True — сейчас показываем зам�
 # >= Profit close -> Close, промежуточные значения — Waiting.
 radio_mode = 'Open'   # режим, выбранный радиокнопкой ('Open'/'Close'/'Auto')
 diff_theor_current = None  # актуальный Diff.theor (обновляют GUI и движок)
+diff_position_current = None  # актуальный Diff.eff.position (для записи в JSON)
 legs_swapped = False  # True — опционы продажи/покупки переставлены местами (режим Close)
 applied_mode = None   # фактически применённый режим ('Open'/'Close'), None — ещё не применялся
 initial_profit_pending = False  # True — после смены ног нужно задать стартовые Profit open/close
@@ -194,6 +196,10 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR_FINAM = os.path.join(BASE_DIR, "data", "Finam")
 TRADES_CSV = os.path.join(DATA_DIR_FINAM, "Finam_Stream_Trades_ALL.csv")
 
+# JSON исходных данных для индикатора Spidometr_01.py: сюда движок и GUI
+# динамически пишут текущие значения (профиты, разницы, режим торговли).
+QUOTER_JSON = os.path.join(BASE_DIR, f'{filename}.json')
+
 TRADES_COLUMNS = ['datetime', 'trade_id', 'order_id', 'option_base', 'ticker',
                   'option_type', 'strike', 'expdate', 'operation', 'volume',
                   'price', 'value', 'volatility']
@@ -215,6 +221,59 @@ def next_client_order_id():
     _order_seq += 1
     ms = int(datetime.now().timestamp() * 1000)
     return f'{filename[:10]}{ms & 0xFFFFFFFF:08X}{_order_seq % 100:02d}'
+
+
+# Последний записанный режим для JSON: Spidometr_01.py принимает только
+# 'Open'/'Close', поэтому Waiting/Auto без сработки не должен оставлять файл
+# без корректного значения — используем последнее осмысленное.
+_json_mode_last = 'Open'
+_json_lock = Lock()   # запись из потоков движка и GUI — сериализуем
+
+
+def _json_mode():
+    """Режим торговли для файла Spidometr_01.py: 'Open' или 'Close'.
+    applied_mode — фактически действующий режим; в Auto без сработки
+    (Waiting) берём сигнал auto_signal_mode; если и его нет — последний
+    записанный, чтобы индикатор всегда получал допустимое значение."""
+    global _json_mode_last
+    if applied_mode in ('Open', 'Close'):
+        _json_mode_last = applied_mode
+    elif radio_mode in ('Open', 'Close'):
+        _json_mode_last = radio_mode
+    else:
+        signal = auto_signal_mode()
+        if signal is not None:
+            _json_mode_last = 'Close' if signal else 'Open'
+    return _json_mode_last
+
+
+def write_quoter_json():
+    """Динамически записать исходные данные для индикатора Spidometr_01.py
+    в {filename}.json: профиты, разницы и режим торговли. Значения читаются
+    из глобального состояния движка/GUI. Запись атомарная (через временный
+    файл), чтобы читатель не поймал частично записанный JSON."""
+    data = {
+        'PROFIT_OPEN': round(float(expected_profit_open), 2),
+        'PROFIT_CLOSE': round(float(expected_profit_close), 2),
+        # Индикатор делает арифметику над значениями — при отсутствии данных
+        # пишем 0.0, а не null, чтобы отрисовка не падала.
+        'DIFF_POSITION': round(float(diff_position_current), 2)
+                         if diff_position_current is not None else 0.0,
+        'DIFF_THEOR': round(float(diff_theor_current), 2)
+                      if diff_theor_current is not None else 0.0,
+        'DIFF_SPREAD': round(float(auto_spread_value()), 2)
+                       if auto_spread_value() is not None else 0.0,
+        'MODE_TRADE': _json_mode(),
+    }
+    tmp_path = QUOTER_JSON + '.tmp'
+    try:
+        with _json_lock:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=4)
+            os.replace(tmp_path, QUOTER_JSON)
+    except Exception as e:
+        logger.error(f'Ошибка записи {QUOTER_JSON}: {e}')
+    return data
 
 
 # ----------------------------------------------------------------------------
@@ -566,13 +625,28 @@ def unsubscribe_all():
 # Данные опционов (Alor) и расчёты
 # ----------------------------------------------------------------------------
 def get_option_data_alor(dataname):
-    """Получаем данные по опциону из Alor, сохраняем в options_data[dataname]."""
+    """Получаем данные по опциону из Alor, сохраняем в options_data[dataname].
+
+    Сетевые ошибки Alor (обрыв соединения, таймаут, SSL) не должны ронять
+    вызывающий поток: функция вызывается прямо из Tkinter-колбэка выбора ноги,
+    и необработанное исключение замораживало GUI с traceback в консоли.
+    При сбое пишем в лог и возвращаем накопленные данные без этой ноги."""
     global options_data
-    alor_board, symbol = ap_provider.dataname_to_alor_board_symbol(dataname)
-    exchange = ap_provider.get_exchange(alor_board, symbol)
-    si = ap_provider.get_symbol_info(exchange, symbol)
+    try:
+        alor_board, symbol = ap_provider.dataname_to_alor_board_symbol(dataname)
+        exchange = ap_provider.get_exchange(alor_board, symbol)
+        si = ap_provider.get_symbol_info(exchange, symbol)
+    except Exception as e:
+        logger.error(f'Не удалось получить данные Alor по {dataname}: {e}')
+        if app_instance is not None:
+            app_instance.add_message(
+                f'Нет данных Alor по {dataname.split(".")[-1]} (сбой соединения): {e}')
+        return options_data
     if not isinstance(si, dict):
         logger.error(f'Alor get_symbol_info вернул не словарь: {si!r} для {exchange}/{symbol}')
+        if app_instance is not None:
+            app_instance.add_message(
+                f'Нет данных Alor по {dataname.split(".")[-1]} (пустой ответ)')
         return options_data
 
     options_data[dataname] = {
@@ -1355,6 +1429,7 @@ def effective_position_diff():
     Для отсутствующей в портфеле ноги берётся IV теоретической цены, поэтому
     Diff.eff.position можно оценить ещё до появления позиции.
     """
+    global diff_position_current
     if not dataname_sell or not dataname_buy:
         return None, 0.0, 0.0, False
     pos_sell = positions_quantity(dataname_sell)
@@ -1366,6 +1441,7 @@ def effective_position_diff():
     if not eff_sell or not eff_buy:
         return None, eff_sell, eff_buy, False
     diff = diff_iv(eff_sell, eff_buy, dataname_sell, dataname_buy)
+    diff_position_current = diff   # для записи в JSON индикатора
     return diff, eff_sell, eff_buy, bool(pos_sell and pos_buy)
 
 
@@ -1670,6 +1746,7 @@ class QuoterEngine:
         diff_theor_current = diff_iv(m_sell[4], m_buy[4], dataname_sell, dataname_buy)
         update_diff_spread(m_sell, dataname_sell, m_buy, dataname_buy,
                            self.legs)   # store=True — свежий last_valid
+        write_quoter_json()   # обновить файл индикатора Spidometr_01.py
 
     def refresh_targets_panel(self, min_interval=0.9):
         """Пересчитать и показать таргет-цены БЕЗ выставления заявок.
@@ -1814,6 +1891,7 @@ class QuoterEngine:
         diff_theor = diff_iv(theor_iv_sell, theor_iv_buy, dataname_sell, dataname_buy)
         global diff_theor_current
         diff_theor_current = diff_theor   # для авто-переключения Open/Close в Auto
+        write_quoter_json()   # обновить файл индикатора Spidometr_01.py
         # Diff.spread посчитан выше (до смещений) — здесь только Diff.select.
         # Diff.select: реально применяемый профит; независимые галки:
         # Th добавляет в выборку Diff.theor, Sp — Diff.spread (при заражении —
@@ -2149,6 +2227,7 @@ class QuoterEngine:
         # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
         # берётся IV теоретической цены
         diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
+        write_quoter_json()   # обновить файл индикатора Spidometr_01.py
         msg_queue.put(('panel', {
             'sell': f"SELL: {tg['target_price_sell']} ({tg['target_iv_sell']:.2f}%) "
                     f"-> sec.target {tg['sec_target_sell']}",
@@ -2363,6 +2442,7 @@ def _preview_targets_impl(app, verbose=False):
     # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
     # берётся IV теоретической цены
     diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
+    write_quoter_json()   # обновить файл индикатора Spidometr_01.py
 
     msg_queue.put(('panel', {
         'sell': f"SELL: {tp_sell} ({tiv_sell:.2f}%) -> sec.target {ask_buy}",
@@ -3195,6 +3275,8 @@ class App:
             # было, повторяем на каждом предрасчёте до успешного применения
             if install_initial_profits(self, values):
                 preview_targets(self, verbose=False)  # таргеты по новым Profit
+        # Динамическая запись исходных данных для Spidometr_01.py
+        write_quoter_json()
         self.root.after(2000, self._schedule_preview)
 
     def add_message(self, text):
