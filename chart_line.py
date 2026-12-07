@@ -32,11 +32,20 @@ Live-режим и Plotly/Dash:
     run_live_chart_window(ticker, ...)   — окно с автоперечитыванием уровней
     show_sr_chart_window(ticker, ...)    — показать/обновить окно из Dash
     close_sr_chart_window()              — закрыть окно
+
+Маркеры сделок базового актива:
+    Окно каждые poll_interval секунд дочитывает новые сделки базового актива
+    из архива data/Finam/Finam_Stream_Trades_ALL.csv (TradesTailReader) и
+    рисует их на графике: покупка — зелёный треугольник остриём вверх,
+    продажа — красный треугольник остриём вниз. Чтение инкрементальное
+    (tail), только по завершённым строкам, поэтому не конфликтует с
+    дозаписью файла другим процессом.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import subprocess
@@ -962,6 +971,11 @@ def plot_sr_levels(df: pd.DataFrame,
 
 CHART_DATA_DIR = Path(__file__).resolve().parent / 'data' / 'Finam'
 
+# Архив сделок всех инструментов (включая базовые активы). Формат: ';'-CSV,
+# UTF-8. Сделки базового актива отличаются пустым option_base/option_type, а
+# тикер равен коду фьючерса (RIZ6, SiZ6, ...). Операция: 'Купля' / 'Продажа'.
+CHART_TRADES_CSV = CHART_DATA_DIR / 'Finam_Stream_Trades_ALL.csv'
+
 
 def _normalize_ticker(ticker: str) -> str:
     return str(ticker).strip().upper().replace('SPBFUT.', '')
@@ -1055,6 +1069,291 @@ def load_bars_csv(path: Union[str, Path]
     return df[columns], signature
 
 
+# ---------------------------------------------------------------------------
+# Сделки базового актива из Finam_Stream_Trades_ALL.csv (маркеры покупки/продажи)
+# ---------------------------------------------------------------------------
+
+# Колонки архива сделок (порядок как в файле и в DashBoardOptionsVolatility).
+TRADES_COLUMNS = (
+    'datetime', 'trade_id', 'order_id', 'option_base', 'ticker',
+    'option_type', 'strike', 'expdate', 'operation', 'volume',
+    'price', 'value', 'volatility',
+)
+
+# Значения колонки operation (кириллица) -> сторона сделки.
+_BUY_OPERATIONS = frozenset({'Купля', 'Покупка'})
+_SELL_OPERATIONS = frozenset({'Продажа', 'Продаж'})
+
+# Оформление маркеров (треугольники).
+BUY_MARKER_COLOR = '#00C853'    # зелёный, остриём вверх
+SELL_MARKER_COLOR = '#FF1744'   # красный, остриём вниз
+
+
+def _snap_to_bar(ts: pd.Timestamp, bar_ns: np.ndarray) -> Optional[int]:
+    """
+    Привязывает время сделки к времени содержащего её бара.
+
+    Сделки приходят с секундной точностью, а бары стоят на границах
+    таймфрейма, поэтому штатный timeToCoordinate() по времени сделки вернул бы
+    null. Берём последний бар с временем <= времени сделки (для сделок после
+    последнего бара — последний бар).
+    """
+    if bar_ns.size == 0:
+        return None
+    idx = int(np.searchsorted(bar_ns, ts.value, side='right')) - 1
+    if idx < 0:
+        idx = 0
+    return int(bar_ns[idx] // 10 ** 9)
+
+
+def _trades_base_markers(df_trades: pd.DataFrame,
+                         ticker: str,
+                         bar_ns: Optional[np.ndarray] = None
+                         ) -> List[Dict[str, Any]]:
+    """Преобразует сделки базового актива в список маркеров для графика."""
+    if df_trades is None or df_trades.empty:
+        return []
+
+    dt = pd.to_datetime(df_trades['datetime'], format='%d.%m.%Y %H:%M:%S',
+                        errors='coerce')
+    price = pd.to_numeric(df_trades['price'], errors='coerce')
+    operation = df_trades['operation'].astype(str).str.strip()
+
+    markers: List[Dict[str, Any]] = []
+    for ts, op, px in zip(dt.to_numpy(), operation.to_numpy(),
+                          price.to_numpy(dtype=float)):
+        if pd.isna(ts) or not np.isfinite(px):
+            continue
+        if op in _BUY_OPERATIONS:
+            side, color = 'buy', BUY_MARKER_COLOR
+        elif op in _SELL_OPERATIONS:
+            side, color = 'sell', SELL_MARKER_COLOR
+        else:
+            continue
+
+        ts = pd.Timestamp(ts)
+        if bar_ns is not None and bar_ns.size:
+            time_sec = _snap_to_bar(ts, bar_ns)
+            if time_sec is None:
+                continue
+        else:
+            # LightweightCharts ожидает UTCTimestamp в секундах; то же
+            # преобразование, что и для баров (naive -> UTC, как astype('int64')).
+            time_sec = int(ts.value // 10 ** 9)
+
+        markers.append({
+            'time': time_sec,
+            'price': float(px),
+            'side': side,
+            'color': color,
+        })
+    return markers
+
+
+class TradesTailReader:
+    """
+    Инкрементальное (tail) чтение архива сделок без блокировки писателя.
+
+    Файл дописывается другим процессом (DashBoardOptionsVolatility) построчно
+    через `open(..., 'a')`, поэтому здесь:
+      * читаем только новые байты от сохранённого смещения (offset);
+      * обрабатываем лишь строки, завершённые '\\n' — неполная последняя
+        строка остаётся непрочитанной до следующего опроса;
+      * при усечении/перезаписи файла (size < offset) чтение начинается заново;
+      * ошибки доступа (файл занят) тихо пропускаются до следующего опроса.
+
+    Возвращает только новые сделки выбранного базового актива, дедуплицируя
+    их по trade_id.
+    """
+
+    def __init__(self, path: Union[str, Path], ticker: str) -> None:
+        self.path = Path(path)
+        self.ticker = _normalize_ticker(ticker)
+        self._offset = 0
+        self._header: Optional[List[str]] = None
+        self._seen: set = set()
+        self._columns_ok = False
+
+    def _parse_header(self, line: str) -> None:
+        self._header = [col.strip().lower()
+                        for col in line.split(';')]
+        required = {'datetime', 'ticker', 'operation', 'price'}
+        self._columns_ok = required.issubset(set(self._header))
+
+    def _parse_line(self, line: str) -> Optional[Dict[str, Any]]:
+        if not self._columns_ok or self._header is None:
+            return None
+        parts = line.split(';')
+        if len(parts) < len(self._header):
+            # Строка ещё дописывается либо повреждена — пропускаем.
+            return None
+        row = dict(zip(self._header, parts))
+
+        if _normalize_ticker(row.get('ticker', '')) != self.ticker:
+            return None
+
+        trade_id = row.get('trade_id', '')
+        if trade_id:
+            if trade_id in self._seen:
+                return None
+            self._seen.add(trade_id)
+
+        return row
+
+    def poll(self) -> List[Dict[str, Any]]:
+        """Возвращает новые сделки базового актива (список dict)."""
+        try:
+            size = self.path.stat().st_size
+        except OSError:
+            return []
+
+        if size < self._offset:
+            # Файл усечён/перезаписан — читаем с начала.
+            self._offset = 0
+            self._header = None
+            self._columns_ok = False
+
+        if size == self._offset:
+            return []
+
+        try:
+            with open(self.path, 'rb') as f:
+                f.seek(self._offset)
+                chunk = f.read()
+        except (OSError, PermissionError):
+            return []
+
+        last_nl = chunk.rfind(b'\n')
+        if last_nl == -1:
+            # Нет ни одной завершённой строки.
+            return []
+
+        complete = chunk[:last_nl + 1]
+        self._offset += len(complete)
+
+        text = complete.decode('utf-8', errors='replace')
+        if self._header is None:
+            text = text.lstrip('\ufeff')
+
+        trades: List[Dict[str, Any]] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if self._header is None:
+                self._parse_header(line)
+                continue
+            row = self._parse_line(line)
+            if row is not None:
+                trades.append(row)
+        return trades
+
+
+# JS-примитив для рисования настоящих треугольных маркеров (в LightweightCharts
+# штатные маркеры поддерживают только стрелки/круг/квадрат, без треугольника).
+_TRIANGLE_MARKER_PRIMITIVE_JS = r"""
+window.__csMakeTriangleMarkers = function() {
+  if (window.__csTrianglePrim) return window.__csTrianglePrim;
+
+  function View(source) { this._source = source; }
+  View.prototype.update = function() {};
+  View.prototype.renderer = function() { return new Renderer(this._source); };
+
+  function Renderer(source) { this._source = source; }
+  Renderer.prototype.draw = function(target) {
+    var src = this._source;
+    if (!src || !src._points || !src._points.length) return;
+    if (!src.chart || !src.series) return;
+    var ts = src.chart.timeScale();
+    var series = src.series;
+    target.useBitmapCoordinateSpace(function(scope) {
+      var ctx = scope.context;
+      var hpr = scope.horizontalPixelRatio;
+      var vpr = scope.verticalPixelRatio;
+      var size = src._size;
+      var half = size * 0.85;
+      for (var i = 0; i < src._points.length; i++) {
+        var m = src._points[i];
+        var x, y;
+        try {
+          x = ts.timeToCoordinate(m.time);
+          y = series.priceToCoordinate(m.price);
+        } catch (e) {
+          continue;
+        }
+        if (x === null || x === undefined || y === null || y === undefined) continue;
+        var X = x * hpr, Y = y * vpr;
+        var h = size * vpr;
+        var w = half * hpr;
+        ctx.beginPath();
+        if (m.side === 'buy') {
+          // зелёный треугольник остриём вверх
+          ctx.moveTo(X, Y - h);
+          ctx.lineTo(X - w, Y);
+          ctx.lineTo(X + w, Y);
+        } else {
+          // красный треугольник остриём вниз
+          ctx.moveTo(X, Y + h);
+          ctx.lineTo(X - w, Y);
+          ctx.lineTo(X + w, Y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = m.color;
+        ctx.fill();
+        ctx.lineWidth = Math.max(1, vpr);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+        ctx.stroke();
+      }
+    });
+  };
+
+  var prim = {
+    _points: [],
+    _size: 11,
+    chart: null,
+    series: null,
+    _requestUpdate: null,
+    attached: function(args) {
+      this.chart = args.chart;
+      this.series = args.series;
+      this._requestUpdate = args.requestUpdate;
+    },
+    detached: function() {},
+    paneViews: function() {
+      if (!this._view) this._view = new View(this);
+      return [this._view];
+    },
+    updateAllViews: function() {},
+    setMarkers: function(points) {
+      this._points = points || [];
+      if (this._requestUpdate) this._requestUpdate();
+    }
+  };
+  window.__csTrianglePrim = prim;
+  return prim;
+};
+"""
+
+
+def _attach_triangle_markers(chart) -> None:
+    """Создаёт и подключает примитив треугольных маркеров к серии свечей."""
+    chart.run_script(_TRIANGLE_MARKER_PRIMITIVE_JS)
+    # attached() библиотека вызывает только с {chart, requestUpdate}, без series,
+    # поэтому ссылку на серию задаём вручную (нужна для priceToCoordinate()).
+    chart.run_script(
+        f'window.__csTrianglePrim = window.__csMakeTriangleMarkers();'
+        f'{chart.id}.series.attachPrimitive(window.__csTrianglePrim);'
+        f'window.__csTrianglePrim.series = {chart.id}.series;'
+        f'window.__csTrianglePrim.chart = {chart.id}.chart;'
+    )
+
+
+def _update_triangle_markers(chart, markers: List[Dict[str, Any]]) -> None:
+    """Передаёт маркеры в примитив (перерисовка без пересоздания серии)."""
+    payload = json.dumps(markers, ensure_ascii=False)
+    chart.run_script(f'window.__csTrianglePrim.setMarkers({payload});')
+
+
 def _chart_process_alive(chart_cls) -> bool:
     wv = getattr(chart_cls, 'WV', None)
     process = getattr(wv, 'wv_process', None) if wv is not None else None
@@ -1117,11 +1416,12 @@ def run_live_chart_window(
     *,
     time_frame: str = 'M15',
     data_dir: Optional[Union[str, Path]] = None,
-    poll_interval: float = 3.0,
+    poll_interval: float = 2.0,
     width: int = 1400,
     height: int = 850,
     fit_on_start: bool = True,
     stop_file: Optional[Union[str, Path]] = None,
+    trades_path: Optional[Union[str, Path]] = None,
 ) -> None:
     """
     Открывает отдельное окно LightweightCharts и обновляет его по мере
@@ -1130,14 +1430,22 @@ def run_live_chart_window(
     Уровни пересчитываются при каждом изменении файла (mtime/size),
     поэтому достаточно дописывать новые бары в CSV.
 
+    Дополнительно окно каждые `poll_interval` секунд дочитывает новые сделки
+    базового актива из архива Finam_Stream_Trades_ALL.csv и рисует на графике
+    маркеры покупки (зелёный треугольник остриём вверх) и продажи (красный
+    треугольник остриём вниз).
+
     :param stop_file: если файл существует, окно закрывается (используется
                       менеджером Dash для корректной остановки процесса).
+    :param trades_path: путь к архиву сделок; по умолчанию
+                        data/Finam/Finam_Stream_Trades_ALL.csv.
     """
     chart_cls = _get_chart_class()
     cfg = _merge_settings(settings)
     path = Path(csv_path) if csv_path else resolve_bars_csv(
         ticker, data_dir, time_frame)
     stop_path = Path(stop_file) if stop_file else None
+    trades_file = Path(trades_path) if trades_path else CHART_TRADES_CSV
 
     chart = chart_cls(
         width=width,
@@ -1145,9 +1453,34 @@ def run_live_chart_window(
         title=f'{_display_ticker(ticker)} {time_frame} — Уровни',
     )
 
+    # Чтение сделок базового актива для маркеров покупки/продажи.
+    trades_reader = TradesTailReader(trades_file, ticker)
+    trades_rows: List[Dict[str, Any]] = []
+    markers_attached = False
+    markers_dirty = False
+
     lines: List[Any] = []
     last_signature = None
     started = False
+
+    def _rebuild_markers(df_bars: pd.DataFrame) -> None:
+        nonlocal markers_dirty
+        if not markers_attached or not trades_rows:
+            return
+        bar_ns = None
+        if df_bars is not None and not df_bars.empty:
+            times = _bar_times(df_bars)
+            bar_ns = np.array([pd.Timestamp(t).value for t in times],
+                              dtype=np.int64)
+        markers = _trades_base_markers(
+            pd.DataFrame(trades_rows, columns=TRADES_COLUMNS),
+            ticker, bar_ns=bar_ns)
+        _update_triangle_markers(chart, markers)
+        buys = sum(1 for m in markers if m['side'] == 'buy')
+        print(f'[Маркеры] {ticker}: всего {len(markers)} '
+              f'(покупка {buys}, продажа {len(markers) - buys}), '
+              f'баров {0 if bar_ns is None else bar_ns.size}', flush=True)
+        markers_dirty = False
 
     try:
         while True:
@@ -1166,11 +1499,25 @@ def run_live_chart_window(
                                 font_size=32)
 
                 if not started:
+                    # Примитив треугольных маркеров подключаем после set(),
+                    # чтобы серия свечей уже существовала.
+                    _attach_triangle_markers(chart)
+                    markers_attached = True
                     chart.show(block=False)
                     if fit_on_start:
                         chart.fit()
                     started = True
                 last_signature = signature
+                # Времена баров могли сдвинуться — пересобираем маркеры.
+                _rebuild_markers(df)
+
+            # Периодическое чтение новых сделок (без блокировки писателя).
+            new_trades = trades_reader.poll()
+            if new_trades:
+                trades_rows.extend(new_trades)
+                markers_dirty = True
+            if markers_dirty:
+                _rebuild_markers(df)
 
             if started and not _chart_process_alive(chart_cls):
                 break
@@ -1496,7 +1843,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help='Таймфрейм (по умолчанию M15)')
     parser.add_argument('--data-dir', default=None,
                         help='Папка data/Finam')
-    parser.add_argument('--poll', type=float, default=3.0,
+    parser.add_argument('--poll', type=float, default=2.0,
                         help='Период опроса CSV, сек')
     parser.add_argument('--source', default=SOURCE_HIGH_LOW,
                         choices=[SOURCE_HIGH_LOW, SOURCE_CLOSE_OPEN])

@@ -27,14 +27,14 @@ MyQuoter.py — котировщик опционной пары (Opener) на F
    добавляет в выборку свою величину (Th — Diff.theor, Sp — Diff.spread).
    В режиме Open берётся наименьшее из включённых величин (Профит, Th, Sp),
    в режиме Close — наибольшее.
-6. Режим Auto: сигнал режима вычисляется из Diff.theor И Diff.spread
-   против Profit open / Profit close из Spinbox: если хотя бы одна из
-   доступных величин <= Profit open — применяется Open; если хотя бы одна
-   >= Profit close — Close (с перестановкой ног и сбросом счётчика
-   «Пар исполнено»; число циклов, выбранное оператором, сохраняется);
-   промежуточные значения — Waiting: жёлтый светодиод, заявки не
-   выставляются, движок ждёт сработки условия и из Waiting возвращается
-   в торговлю, не завершаясь.
+6. Режим Auto: сигнал режима вычисляется от реальной Diff.eff.position и
+   Sel.profit с учётом галок Th/Sp своего режима. Open включается, если
+   включённая галкой величина Diff.theor/Diff.spread стала меньше
+   (Diff.eff.position - Sel.profit); Close — если стала больше
+   (Diff.eff.position + Sel.profit). Отключённая галка исключает свою
+   величину из проверки своего режима. Промежуточная зона — Waiting:
+   жёлтый светодиод, заявки не выставляются, движок ждёт сработки условия
+   и из Waiting возвращается в торговлю, не завершаясь.
 7. Лимит гарантийного обеспечения (GM,%): при превышении limit_gm
    запрещены заявки, увеличивающие абсолютное значение позиции по опциону
    (разрешаются только сокращающие её) — с уведомлением в окне сообщений.
@@ -149,10 +149,10 @@ diff_spread_last_valid = None
 diff_spread_frozen = False  # True — сейчас показываем замороженное значение
 
 # --- режим работы (радиокнопки Open/Close/Auto) ---
-# Сигнал Auto вычисляется из Diff.theor И Diff.spread против Profit
-# open/close из Spinbox (см. auto_signal_mode): если хотя бы одна из
-# доступных величин <= Profit open -> Open, если хотя бы одна
-# >= Profit close -> Close, промежуточные значения — Waiting.
+# Сигнал Auto вычисляется от Diff.eff.position и Sel.profit с учётом галок
+# Th/Sp (см. auto_signal_mode): Open — включённая величина Diff.theor/
+# Diff.spread меньше (Diff.eff.position - Sel.profit); Close — больше
+# (Diff.eff.position + Sel.profit); иначе — Waiting.
 radio_mode = 'Open'   # режим, выбранный радиокнопкой ('Open'/'Close'/'Auto')
 diff_theor_current = None  # актуальный Diff.theor (обновляют GUI и движок)
 diff_position_current = None  # актуальный Diff.eff.position (для записи в JSON)
@@ -247,11 +247,22 @@ def _json_mode():
     return _json_mode_last
 
 
+def _json_flags():
+    """Активные галки Th/Sp для записанного режима (Open/Close):
+    (theor, spread). Индикатор исключает выключенную величину из выбора
+    max/min для стрелки. Для режима из _json_mode берётся его набор флагов."""
+    if _json_mode() == 'Close':
+        return bool(theor_flag_close), bool(spread_flag_close)
+    return bool(theor_flag_open), bool(spread_flag_open)
+
+
 def write_quoter_json():
     """Динамически записать исходные данные для индикатора Spidometr_01.py
-    в {filename}.json: профиты, разницы и режим торговли. Значения читаются
-    из глобального состояния движка/GUI. Запись атомарная (через временный
-    файл), чтобы читатель не поймал частично записанный JSON."""
+    в {filename}.json: профиты, разницы, Sel.profit, режим торговли и активные
+    галки Th/Sp. Значения читаются из глобального состояния движка/GUI. Запись
+    атомарная (через временный файл), чтобы читатель не поймал частично
+    записанный JSON."""
+    theor_flag, spread_flag = _json_flags()
     data = {
         'PROFIT_OPEN': round(float(expected_profit_open), 2),
         'PROFIT_CLOSE': round(float(expected_profit_close), 2),
@@ -263,7 +274,15 @@ def write_quoter_json():
                       if diff_theor_current is not None else 0.0,
         'DIFF_SPREAD': round(float(auto_spread_value()), 2)
                        if auto_spread_value() is not None else 0.0,
+        # Sel.profit: половина ширины рабочей зоны. Индикатор строит границы
+        # красной (Diff.eff.position - Sel.profit) и зелёной
+        # (Diff.eff.position + Sel.profit) зон по этому значению.
+        'SEL_PROFIT': round(float(select_profit), 2),
         'MODE_TRADE': _json_mode(),
+        # Галки Th/Sp: выключенная величина не учитывается стрелкой
+        # индикатора при выборе max/min.
+        'THEOR_FLAG': theor_flag,
+        'SPREAD_FLAG': spread_flag,
     }
     tmp_path = QUOTER_JSON + '.tmp'
     try:
@@ -1732,11 +1751,12 @@ class QuoterEngine:
         return False
 
     def refresh_signal_values(self):
-        """Обновить Diff.theor и Diff.spread вне торговых фаз (Waiting, пауза
-        между циклами). Обязательно для сигнала Auto: в Waiting
-        compute_targets не вызывается, а предрасчёт GUI обновляет значения
-        только при остановленном движке — без этого обновления сигнал застыл
-        бы на момент ухода в Waiting и условие никогда не сработало бы.
+        """Обновить Diff.theor, Diff.spread и Diff.eff.position вне торговых
+        фаз (Waiting, пауза между циклами). Обязательно для сигнала Auto:
+        в Waiting compute_targets не вызывается, а предрасчёт GUI обновляет
+        значения только при остановленном движке — без этого обновления
+        сигнал застыл бы на момент ухода в Waiting и условие никогда не
+        сработало бы.
         Заявок в Waiting нет (cleanup сделан), «заражение» невозможно —
         серединам разрешаем пополнять last_valid."""
         m_sell, m_buy = leg_market(dataname_sell), leg_market(dataname_buy)
@@ -1746,6 +1766,7 @@ class QuoterEngine:
         diff_theor_current = diff_iv(m_sell[4], m_buy[4], dataname_sell, dataname_buy)
         update_diff_spread(m_sell, dataname_sell, m_buy, dataname_buy,
                            self.legs)   # store=True — свежий last_valid
+        effective_position_diff()   # обновить diff_position_current для сигнала
         write_quoter_json()   # обновить файл индикатора Spidometr_01.py
 
     def refresh_targets_panel(self, min_interval=0.9):
@@ -1769,18 +1790,21 @@ class QuoterEngine:
             self.emit_panel(tg)
 
     def wait_signal(self):
-        """Ожидание выхода из промежуточной зоны Auto (Waiting): пока Diff.theor
-        и Diff.spread между Profit open и Profit close, заявки не выставляются.
-        На каждой итерации обновляет Diff.theor/Diff.spread
-        (refresh_signal_values). Вызывается из run() на старте, при уходе
-        в Waiting из торговых циклов и при ожидании новой торговой задачи."""
+        """Ожидание выхода из промежуточной зоны Auto (Waiting): пока ни
+        условие Open (величина Diff.theor/Diff.spread с включённой галкой
+        Th/Sp ниже Diff.eff.position - Sel.profit), ни условие Close (выше
+        Diff.eff.position + Sel.profit) не выполнено, заявки не выставляются.
+        На каждой итерации обновляет Diff.theor/Diff.spread и
+        Diff.eff.position (refresh_signal_values). Вызывается из run() на
+        старте, при уходе в Waiting из торговых циклов и при ожидании новой
+        торговой задачи."""
         self.refresh_signal_values()
         if not auto_waiting():
             return
         set_trading_mode_label('Waiting')
         self.set_led('yellow')    # Waiting: движок работает, заявки не выставляются
-        self.say('Auto: Waiting — Diff.theor и Diff.spread между Profit open '
-                 'и Profit close, ожидание')
+        self.say('Auto: Waiting — Diff.theor/Diff.spread в промежуточной зоне '
+                 '(Diff.eff.position ± Sel.profit), ожидание')
         self.refresh_targets_panel()   # сразу показать текущие цели
         while running and auto_waiting():
             self.refresh_signal_values()
@@ -2379,22 +2403,22 @@ def _preview_targets_impl(app, verbose=False):
     global diff_theor_current
     diff_theor_current = diff_theor   # для авто-переключения Open/Close в Auto
 
+    # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
+    # берётся IV теоретической цены. Обновляет diff_position_current —
+    # нужна для сигнала Auto (auto_signal_mode).
+    diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
+
     # Режим, профит и флаги предрасчёта — как у движка в текущий момент:
     # по выбранной радиокнопке; в Auto — по применённому сигналу, а до
-    # первой сработки — по текущему сигналу из Diff.theor; None — Waiting.
+    # первой сработки — по текущему сигналу (Diff.eff.position и Sel.profit
+    # против включённых галками Diff.theor/Diff.spread); None — Waiting.
     if radio_mode in ('Open', 'Close'):
         sel_mode = radio_mode
     elif applied_mode is not None:
         sel_mode = applied_mode
-    elif diff_theor is not None:
-        if diff_theor <= expected_profit_open:
-            sel_mode = 'Open'
-        elif diff_theor >= expected_profit_close:
-            sel_mode = 'Close'
-        else:
-            sel_mode = None
     else:
-        sel_mode = None
+        signal = auto_signal_mode()
+        sel_mode = None if signal is None else ('Open' if not signal else 'Close')
     if sel_mode == 'Close':
         sel_profit = expected_profit_close
         sel_th, sel_sp = theor_flag_close, spread_flag_close
@@ -2439,9 +2463,8 @@ def _preview_targets_impl(app, verbose=False):
     diff_select = round(effective_profit(diff_theor, diff_spread, sel_mode,
                                          sel_profit, sel_th, sel_sp), 2)
 
-    # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
-    # берётся IV теоретической цены
-    diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
+    # Diff.eff.position уже пересчитана выше (перед выбором sel_mode);
+    # diff_pos/eff_sell/eff_buy/pos_real берём из того же вызова.
     write_quoter_json()   # обновить файл индикатора Spidometr_01.py
 
     msg_queue.put(('panel', {
@@ -2487,11 +2510,11 @@ def active_mode(app):
 
 
 def effective_mode(app):
-    """Действующий режим 'Open'/'Close'. В Auto определяется значением
-    Diff.theor и Diff.spread против Profit open / Profit close: если хотя
-    бы одна из доступных величин <= Profit open -> 'Open', если хотя бы
-    одна >= Profit close -> 'Close', промежуточные значения — None
-    (ожидание сработки условия)."""
+    """Действующий режим 'Open'/'Close'. В Auto определяется сигналом
+    auto_signal_mode (Diff.eff.position и Sel.profit против включённых
+    галками Th/Sp величин Diff.theor/Diff.spread): Open при уходе величины
+    ниже (Diff.eff.position - Sel.profit), Close — выше
+    (Diff.eff.position + Sel.profit); иначе None (Waiting)."""
     mode = active_mode(app)
     if mode == 'Auto':
         signal = auto_signal_mode()
@@ -2633,27 +2656,52 @@ def auto_spread_value():
     return diff_spread_current if diff_spread_current is not None else diff_spread_last_valid
 
 
+def auto_signal_values(theor_enabled, spread_enabled):
+    """Diff-величины для сигнала Auto с учётом галок Th/Sp своего режима:
+    Th включает Diff.theor, Sp — Diff.spread (при «заражении» середины —
+    последнее валидное). Отключённая галка исключает свою величину, поэтому
+    выключение Th и/или Sp убирает соответствующие проверки сигнала.
+    Недоступная величина (None или «заражённая» без истории) не попадает."""
+    values = []
+    if theor_enabled and diff_theor_current is not None:
+        values.append(diff_theor_current)
+    if spread_enabled:
+        d = auto_spread_value()
+        if d is not None:
+            values.append(d)
+    return values
+
+
 def auto_signal_mode():
-    """Режим для Auto по текущим Diff.theor и Diff.spread против Profit
-    open / Profit close из Spinbox: если хотя бы одна из доступных величин
-    <= Profit open -> False (Open); иначе если хотя бы одна >= Profit close
-    -> True (Close); промежуточная зона -> None (Waiting).
-    Недоступная величина (None или «заражённая» без истории) исключается —
-    работает другая; если недоступны обе, движок ждёт. Конфликт (одна
-    величина в зоне Open, другая в зоне Close) разрешается в пользу Open:
-    порядок условий в постановке задачи — сначала Open, затем Close."""
-    values = [v for v in (diff_theor_current, auto_spread_value()) if v is not None]
-    if not values:
+    """Режим для Auto по реальной Diff.eff.position и Sel.profit.
+
+    Пороги считаются от Diff.eff.position (положение портфеля):
+      Open  — если какая-либо включённая (галка Th/Sp рядом с Profit open)
+              величина Diff.theor/Diff.spread стала МЕНЬШЕ
+              (Diff.eff.position - Sel.profit);
+      Close — если какая-либо включённая (галка Th/Sp рядом с Profit close)
+              величина стала БОЛЬШЕ (Diff.eff.position + Sel.profit).
+    Отключённая галка исключает свою величину из проверки своего режима
+    (см. auto_signal_values). Возвращает False (Open), True (Close) или
+    None (Waiting). Конфликт (Open и Close выполнены одновременно)
+    разрешается в пользу Open: сначала проверяется Open.
+    Если Diff.eff.position недоступна (нет данных/котировок) — пороги
+    вычислить нельзя, движок ждёт (None)."""
+    if diff_position_current is None:
         return None
-    if any(v <= expected_profit_open for v in values):
+    open_threshold = diff_position_current - select_profit
+    close_threshold = diff_position_current + select_profit
+    open_values = auto_signal_values(theor_flag_open, spread_flag_open)
+    close_values = auto_signal_values(theor_flag_close, spread_flag_close)
+    if any(v < open_threshold for v in open_values):
         return False          # Open
-    if any(v >= expected_profit_close for v in values):
+    if any(v > close_threshold for v in close_values):
         return True           # Close
     return None               # ожидание
 
 
 def auto_waiting():
-    """True — режим Auto и Diff.theor и Diff.spread в промежуточной зоне
+    """True — режим Auto и ни одно из условий Open/Close не выполнено
     (движок ждёт)."""
     return active_mode(None) == 'Auto' and auto_signal_mode() is None
 
@@ -2714,6 +2762,7 @@ def toggle_flags(app, theor_var, spread_var, is_open):
         theor_flag, spread_flag = theor, spread
     app.add_message(f'Флаги {"Open" if is_open else "Close"}: '
                     f'Th (Diff.theor) {theor} | Sp (Diff.spread) {spread}')
+    write_quoter_json()   # сразу обновить галки в файле индикатора
 
 
 def toggle_theor(app, var):
@@ -2834,8 +2883,8 @@ def set_mode(app, mode):
         set_trading_mode_label('Waiting')
         if engine is not None:
             engine.cleanup()    # выходим из торговли — снимаем активные заявки
-        app.add_message('Auto: Waiting — Diff.theor и Diff.spread между '
-                        'Profit open и Profit close, движок ждёт')
+        app.add_message('Auto: Waiting — Diff.theor/Diff.spread в промежуточной '
+                        'зоне (Diff.eff.position ± Sel.profit), движок ждёт')
         return
     # В Auto число циклов не сбрасываем: возврат в Open из Close/Waiting
     # должен сохранять последнее состояние, выбранное оператором/сигналом.
@@ -2878,8 +2927,9 @@ def set_mode(app, mode):
 
 def on_mode_change(app):
     """Переключение радиокнопки режима Open/Close/Auto: запоминает выбор
-    для движка и применяет действующий режим (в Auto — по Diff.theor,
-    включая Waiting в промежуточной зоне)."""
+    для движка и применяет действующий режим (в Auto — по сигналу
+    Diff.eff.position/Sel.profit с учётом галок Th/Sp, включая Waiting
+    в промежуточной зоне)."""
     global radio_mode
     radio_mode = app.mode_var.get()
     set_mode(app, effective_mode(app))
@@ -2917,6 +2967,7 @@ def selected_select_profit(app):
         app.add_message(f'Sel.profit: {select_profit:.1f}')
         # Sel.profit участвует в предустановке переворота — обновляем сразу
         apply_reversal_preset(app)
+        write_quoter_json()   # сразу обновить Sel.profit в файле индикатора
 
 
 def selected_lot_count(app):
@@ -3265,7 +3316,7 @@ class App:
 
     def _schedule_preview(self):
         check_auto_signal(self)  # режим Auto: переключение по сигналу
-        # (Diff.theor / Diff.spread против Profit open/close)
+        # (Diff.eff.position и Sel.profit против включённых галками Diff.theor/Diff.spread)
         if not running and dataname_sell and dataname_buy:
             # Предустановка переворота: в ручном режиме и Auto на стоянке
             # панель движка не обновляется, поэтому пересчитываем здесь
