@@ -29,12 +29,15 @@ MyQuoter.py — котировщик опционной пары (Opener) на F
    в режиме Close — наибольшее.
 6. Режим Auto: сигнал режима вычисляется от реальной Diff.eff.position и
    Sel.profit с учётом галок Th/Sp своего режима. Open включается, если
-   включённая галкой величина Diff.theor/Diff.spread стала меньше
-   (Diff.eff.position - Sel.profit); Close — если стала больше
-   (Diff.eff.position + Sel.profit). Отключённая галка исключает свою
-   величину из проверки своего режима. Промежуточная зона — Waiting:
-   жёлтый светодиод, заявки не выставляются, движок ждёт сработки условия
-   и из Waiting возвращается в торговлю, не завершаясь.
+   величина Diff.theor/Diff.spread с включённой галкой Th/Sp рядом с
+   Profit open стала меньше ПОЛОВИНЫ разности (Diff.eff.position - Sel.profit)
+   / 2; Close — если величина с включённой галкой Th/Sp рядом с Profit close
+   стала больше ПОЛОВИНЫ суммы (Diff.eff.position + Sel.profit) / 2. При обеих
+   включённых галках Th и Sp берётся величина с наибольшим абсолютным
+   значением. Отключённая галка исключает свою величину из проверки своего
+   режима. Промежуточная зона — Waiting: жёлтый светодиод, заявки не
+   выставляются, движок ждёт сработки условия и из Waiting возвращается в
+   торговлю, не завершаясь.
 7. Лимит гарантийного обеспечения (GM,%): при превышении limit_gm
    запрещены заявки, увеличивающие абсолютное значение позиции по опциону
    (разрешаются только сокращающие её) — с уведомлением в окне сообщений.
@@ -150,9 +153,12 @@ diff_spread_frozen = False  # True — сейчас показываем зам�
 
 # --- режим работы (радиокнопки Open/Close/Auto) ---
 # Сигнал Auto вычисляется от Diff.eff.position и Sel.profit с учётом галок
-# Th/Sp (см. auto_signal_mode): Open — включённая величина Diff.theor/
-# Diff.spread меньше (Diff.eff.position - Sel.profit); Close — больше
-# (Diff.eff.position + Sel.profit); иначе — Waiting.
+# Th/Sp (см. auto_signal_mode): Open — величина Diff.theor/Diff.spread с
+# включённой галкой Th/Sp рядом с Profit open меньше половины разности
+# (Diff.eff.position - Sel.profit) / 2; Close — величина с включённой галкой
+# рядом с Profit close больше половины суммы (Diff.eff.position + Sel.profit)
+# / 2; иначе — Waiting. При обеих включённых галках берётся наибольшая по
+# абсолютному значению величина.
 radio_mode = 'Open'   # режим, выбранный радиокнопкой ('Open'/'Close'/'Auto')
 diff_theor_current = None  # актуальный Diff.theor (обновляют GUI и движок)
 diff_position_current = None  # актуальный Diff.eff.position (для записи в JSON)
@@ -1792,8 +1798,9 @@ class QuoterEngine:
     def wait_signal(self):
         """Ожидание выхода из промежуточной зоны Auto (Waiting): пока ни
         условие Open (величина Diff.theor/Diff.spread с включённой галкой
-        Th/Sp ниже Diff.eff.position - Sel.profit), ни условие Close (выше
-        Diff.eff.position + Sel.profit) не выполнено, заявки не выставляются.
+        Th/Sp ниже половины разности (Diff.eff.position - Sel.profit) / 2),
+        ни условие Close (выше половины суммы (Diff.eff.position + Sel.profit)
+        / 2) не выполнено, заявки не выставляются.
         На каждой итерации обновляет Diff.theor/Diff.spread и
         Diff.eff.position (refresh_signal_values). Вызывается из run() на
         старте, при уходе в Waiting из торговых циклов и при ожидании новой
@@ -1804,7 +1811,7 @@ class QuoterEngine:
         set_trading_mode_label('Waiting')
         self.set_led('yellow')    # Waiting: движок работает, заявки не выставляются
         self.say('Auto: Waiting — Diff.theor/Diff.spread в промежуточной зоне '
-                 '(Diff.eff.position ± Sel.profit), ожидание')
+                 '((Diff.eff.position ± Sel.profit) / 2), ожидание')
         self.refresh_targets_panel()   # сразу показать текущие цели
         while running and auto_waiting():
             self.refresh_signal_values()
@@ -2513,8 +2520,9 @@ def effective_mode(app):
     """Действующий режим 'Open'/'Close'. В Auto определяется сигналом
     auto_signal_mode (Diff.eff.position и Sel.profit против включённых
     галками Th/Sp величин Diff.theor/Diff.spread): Open при уходе величины
-    ниже (Diff.eff.position - Sel.profit), Close — выше
-    (Diff.eff.position + Sel.profit); иначе None (Waiting)."""
+    ниже половины разности (Diff.eff.position - Sel.profit) / 2, Close —
+    выше половины суммы (Diff.eff.position + Sel.profit) / 2; иначе None
+    (Waiting)."""
     mode = active_mode(app)
     if mode == 'Auto':
         signal = auto_signal_mode()
@@ -2656,12 +2664,13 @@ def auto_spread_value():
     return diff_spread_current if diff_spread_current is not None else diff_spread_last_valid
 
 
-def auto_signal_values(theor_enabled, spread_enabled):
-    """Diff-величины для сигнала Auto с учётом галок Th/Sp своего режима:
+def auto_signal_value(theor_enabled, spread_enabled):
+    """Diff-величина для сигнала Auto с учётом галок Th/Sp своего режима:
     Th включает Diff.theor, Sp — Diff.spread (при «заражении» середины —
-    последнее валидное). Отключённая галка исключает свою величину, поэтому
-    выключение Th и/или Sp убирает соответствующие проверки сигнала.
-    Недоступная величина (None или «заражённая» без истории) не попадает."""
+    последнее валидное). Отключённая галка исключает свою величину.
+    Если включены ОБЕ галки, берётся величина с наибольшим абсолютным
+    значением (по условию режима Auto); при одной галке — её значение.
+    Возвращает None, если ни одна включённая величина недоступна."""
     values = []
     if theor_enabled and diff_theor_current is not None:
         values.append(diff_theor_current)
@@ -2669,33 +2678,38 @@ def auto_signal_values(theor_enabled, spread_enabled):
         d = auto_spread_value()
         if d is not None:
             values.append(d)
-    return values
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    return max(values, key=abs)
 
 
 def auto_signal_mode():
     """Режим для Auto по реальной Diff.eff.position и Sel.profit.
 
-    Пороги считаются от Diff.eff.position (положение портфеля):
-      Open  — если какая-либо включённая (галка Th/Sp рядом с Profit open)
-              величина Diff.theor/Diff.spread стала МЕНЬШЕ
-              (Diff.eff.position - Sel.profit);
-      Close — если какая-либо включённая (галка Th/Sp рядом с Profit close)
-              величина стала БОЛЬШЕ (Diff.eff.position + Sel.profit).
-    Отключённая галка исключает свою величину из проверки своего режима
-    (см. auto_signal_values). Возвращает False (Open), True (Close) или
-    None (Waiting). Конфликт (Open и Close выполнены одновременно)
-    разрешается в пользу Open: сначала проверяется Open.
-    Если Diff.eff.position недоступна (нет данных/котировок) — пороги
-    вычислить нельзя, движок ждёт (None)."""
+    Пороги — половина зон вокруг Diff.eff.position (положение портфеля):
+      Open  — если величина Diff.theor/Diff.spread с включённой галкой
+              Th/Sp рядом с Profit open стала МЕНЬШЕ
+              (Diff.eff.position - Sel.profit) / 2;
+      Close — если величина с включённой галкой Th/Sp рядом с Profit close
+              стала БОЛЬШЕ (Diff.eff.position + Sel.profit) / 2.
+    Для режима берётся одна величина (см. auto_signal_value): при обеих
+    включённых галках — наибольшая по абсолютному значению. Отключённая
+    галка исключает свою величину из проверки своего режима.
+    Возвращает False (Open), True (Close) или None (Waiting). Конфликт
+    (Open и Close выполнены одновременно) разрешается в пользу Open: сначала
+    проверяется Open. Если Diff.eff.position недоступна (нет данных/
+    котировок) — пороги вычислить нельзя, движок ждёт (None)."""
     if diff_position_current is None:
         return None
-    open_threshold = diff_position_current - select_profit
-    close_threshold = diff_position_current + select_profit
-    open_values = auto_signal_values(theor_flag_open, spread_flag_open)
-    close_values = auto_signal_values(theor_flag_close, spread_flag_close)
-    if any(v < open_threshold for v in open_values):
+    open_threshold = (diff_position_current - select_profit) / 2
+    close_threshold = (diff_position_current + select_profit) / 2
+    open_value = auto_signal_value(theor_flag_open, spread_flag_open)
+    close_value = auto_signal_value(theor_flag_close, spread_flag_close)
+    if open_value is not None and open_value < open_threshold:
         return False          # Open
-    if any(v > close_threshold for v in close_values):
+    if close_value is not None and close_value > close_threshold:
         return True           # Close
     return None               # ожидание
 
@@ -2884,7 +2898,7 @@ def set_mode(app, mode):
         if engine is not None:
             engine.cleanup()    # выходим из торговли — снимаем активные заявки
         app.add_message('Auto: Waiting — Diff.theor/Diff.spread в промежуточной '
-                        'зоне (Diff.eff.position ± Sel.profit), движок ждёт')
+                        'зоне ((Diff.eff.position ± Sel.profit) / 2), движок ждёт')
         return
     # В Auto число циклов не сбрасываем: возврат в Open из Close/Waiting
     # должен сохранять последнее состояние, выбранное оператором/сигналом.
