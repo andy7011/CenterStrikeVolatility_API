@@ -28,16 +28,19 @@ MyQuoter.py — котировщик опционной пары (Opener) на F
    В режиме Open берётся наименьшее из включённых величин (Профит, Th, Sp),
    в режиме Close — наибольшее.
 6. Режим Auto: сигнал режима вычисляется от реальной Diff.eff.position и
-   Sel.profit с учётом галок Th/Sp своего режима. Open включается, если
-   величина Diff.theor/Diff.spread с включённой галкой Th/Sp рядом с
-   Profit open стала меньше ПОЛОВИНЫ разности (Diff.eff.position - Sel.profit)
-   / 2; Close — если величина с включённой галкой Th/Sp рядом с Profit close
-   стала больше ПОЛОВИНЫ суммы (Diff.eff.position + Sel.profit) / 2. При обеих
-   включённых галках Th и Sp берётся величина с наибольшим абсолютным
-   значением. Отключённая галка исключает свою величину из проверки своего
-   режима. Промежуточная зона — Waiting: жёлтый светодиод, заявки не
-   выставляются, движок ждёт сработки условия и из Waiting возвращается в
-   торговлю, не завершаясь.
+   Sel.profit с учётом галок Th/Sp своего режима. Пороги симметричны
+   относительно Diff.eff.position — по половине Sel.profit в каждую сторону
+   (переключение на середине профита). Open включается, если величина
+   Diff.theor/Diff.spread с включённой галкой Th/Sp рядом с Profit open стала
+   меньше (Diff.eff.position - Sel.profit / 2); Close — если величина с
+   включённой галкой Th/Sp рядом с Profit close стала больше
+   (Diff.eff.position + Sel.profit / 2). Зона Waiting [P - Sel/2, P + Sel/2]
+   всегда отцентрована на P и имеет ширину Sel.profit. При обеих включённых
+   галках Th и Sp берётся величина с наибольшим абсолютным значением.
+   Отключённая галка исключает свою величину из проверки своего режима.
+   Промежуточная зона — Waiting: жёлтый светодиод, заявки не выставляются,
+   движок ждёт сработки условия и из Waiting возвращается в торговлю,
+   не завершаясь.
 7. Лимит гарантийного обеспечения (GM,%): при превышении limit_gm
    запрещены заявки, увеличивающие абсолютное значение позиции по опциону
    (разрешаются только сокращающие её) — с уведомлением в окне сообщений.
@@ -153,11 +156,11 @@ diff_spread_frozen = False  # True — сейчас показываем зам�
 
 # --- режим работы (радиокнопки Open/Close/Auto) ---
 # Сигнал Auto вычисляется от Diff.eff.position и Sel.profit с учётом галок
-# Th/Sp (см. auto_signal_mode): Open — величина Diff.theor/Diff.spread с
-# включённой галкой Th/Sp рядом с Profit open меньше половины разности
-# (Diff.eff.position - Sel.profit) / 2; Close — величина с включённой галкой
-# рядом с Profit close больше половины суммы (Diff.eff.position + Sel.profit)
-# / 2; иначе — Waiting. При обеих включённых галках берётся наибольшая по
+# Th/Sp (см. auto_signal_mode). Пороги симметричны: Open — величина
+# Diff.theor/Diff.spread с включённой галкой Th/Sp рядом с Profit open
+# меньше (Diff.eff.position - Sel.profit / 2); Close — величина с включённой
+# галкой рядом с Profit close больше (Diff.eff.position + Sel.profit / 2);
+# иначе — Waiting. При обеих включённых галках берётся наибольшая по
 # абсолютному значению величина.
 radio_mode = 'Open'   # режим, выбранный радиокнопкой ('Open'/'Close'/'Auto')
 diff_theor_current = None  # актуальный Diff.theor (обновляют GUI и движок)
@@ -202,7 +205,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR_FINAM = os.path.join(BASE_DIR, "data", "Finam")
 TRADES_CSV = os.path.join(DATA_DIR_FINAM, "Finam_Stream_Trades_ALL.csv")
 
-# JSON исходных данных для индикатора Spidometr_01.py: сюда движок и GUI
+# JSON исходных данных для индикатора: сюда движок и GUI
 # динамически пишут текущие значения (профиты, разницы, режим торговли).
 QUOTER_JSON = os.path.join(BASE_DIR, f'{filename}.json')
 
@@ -229,7 +232,7 @@ def next_client_order_id():
     return f'{filename[:10]}{ms & 0xFFFFFFFF:08X}{_order_seq % 100:02d}'
 
 
-# Последний записанный режим для JSON: Spidometr_01.py принимает только
+# Последний записанный режим для JSON: индикатор принимает только
 # 'Open'/'Close', поэтому Waiting/Auto без сработки не должен оставлять файл
 # без корректного значения — используем последнее осмысленное.
 _json_mode_last = 'Open'
@@ -237,7 +240,7 @@ _json_lock = Lock()   # запись из потоков движка и GUI —
 
 
 def _json_mode():
-    """Режим торговли для файла Spidometr_01.py: 'Open' или 'Close'.
+    """Режим торговли для файла JSON: 'Open' или 'Close'.
     applied_mode — фактически действующий режим; в Auto без сработки
     (Waiting) берём сигнал auto_signal_mode; если и его нет — последний
     записанный, чтобы индикатор всегда получал допустимое значение."""
@@ -263,7 +266,7 @@ def _json_flags():
 
 
 def write_quoter_json():
-    """Динамически записать исходные данные для индикатора Spidometr_01.py
+    """Динамически записать исходные данные для индикатора
     в {filename}.json: профиты, разницы, Sel.profit, режим торговли и активные
     галки Th/Sp. Значения читаются из глобального состояния движка/GUI. Запись
     атомарная (через временный файл), чтобы читатель не поймал частично
@@ -1773,7 +1776,7 @@ class QuoterEngine:
         update_diff_spread(m_sell, dataname_sell, m_buy, dataname_buy,
                            self.legs)   # store=True — свежий last_valid
         effective_position_diff()   # обновить diff_position_current для сигнала
-        write_quoter_json()   # обновить файл индикатора Spidometr_01.py
+        write_quoter_json()   # обновить файл индикатора
 
     def refresh_targets_panel(self, min_interval=0.9):
         """Пересчитать и показать таргет-цены БЕЗ выставления заявок.
@@ -1798,9 +1801,10 @@ class QuoterEngine:
     def wait_signal(self):
         """Ожидание выхода из промежуточной зоны Auto (Waiting): пока ни
         условие Open (величина Diff.theor/Diff.spread с включённой галкой
-        Th/Sp ниже половины разности (Diff.eff.position - Sel.profit) / 2),
-        ни условие Close (выше половины суммы (Diff.eff.position + Sel.profit)
-        / 2) не выполнено, заявки не выставляются.
+        Th/Sp ниже (Diff.eff.position - Sel.profit / 2)), ни условие Close
+        (выше (Diff.eff.position + Sel.profit / 2)) не выполнено, заявки
+        не выставляются. Пороги симметричны относительно Diff.eff.position
+        (по половине Sel.profit в каждую сторону).
         На каждой итерации обновляет Diff.theor/Diff.spread и
         Diff.eff.position (refresh_signal_values). Вызывается из run() на
         старте, при уходе в Waiting из торговых циклов и при ожидании новой
@@ -1811,7 +1815,7 @@ class QuoterEngine:
         set_trading_mode_label('Waiting')
         self.set_led('yellow')    # Waiting: движок работает, заявки не выставляются
         self.say('Auto: Waiting — Diff.theor/Diff.spread в промежуточной зоне '
-                 '((Diff.eff.position ± Sel.profit) / 2), ожидание')
+                 '(Diff.eff.position ± Sel.profit / 2), ожидание')
         self.refresh_targets_panel()   # сразу показать текущие цели
         while running and auto_waiting():
             self.refresh_signal_values()
@@ -1922,7 +1926,7 @@ class QuoterEngine:
         diff_theor = diff_iv(theor_iv_sell, theor_iv_buy, dataname_sell, dataname_buy)
         global diff_theor_current
         diff_theor_current = diff_theor   # для авто-переключения Open/Close в Auto
-        write_quoter_json()   # обновить файл индикатора Spidometr_01.py
+        write_quoter_json()   # обновить файл индикатора
         # Diff.spread посчитан выше (до смещений) — здесь только Diff.select.
         # Diff.select: реально применяемый профит; независимые галки:
         # Th добавляет в выборку Diff.theor, Sp — Diff.spread (при заражении —
@@ -2258,7 +2262,7 @@ class QuoterEngine:
         # Diff.eff.position: разница eff_iv ног; для отсутствующей ноги
         # берётся IV теоретической цены
         diff_pos, eff_sell, eff_buy, pos_real = effective_position_diff()
-        write_quoter_json()   # обновить файл индикатора Spidometr_01.py
+        write_quoter_json()   # обновить файл индикатора
         msg_queue.put(('panel', {
             'sell': f"SELL: {tg['target_price_sell']} ({tg['target_iv_sell']:.2f}%) "
                     f"-> sec.target {tg['sec_target_sell']}",
@@ -2472,7 +2476,7 @@ def _preview_targets_impl(app, verbose=False):
 
     # Diff.eff.position уже пересчитана выше (перед выбором sel_mode);
     # diff_pos/eff_sell/eff_buy/pos_real берём из того же вызова.
-    write_quoter_json()   # обновить файл индикатора Spidometr_01.py
+    write_quoter_json()   # обновить файл индикатора
 
     msg_queue.put(('panel', {
         'sell': f"SELL: {tp_sell} ({tiv_sell:.2f}%) -> sec.target {ask_buy}",
@@ -2520,9 +2524,8 @@ def effective_mode(app):
     """Действующий режим 'Open'/'Close'. В Auto определяется сигналом
     auto_signal_mode (Diff.eff.position и Sel.profit против включённых
     галками Th/Sp величин Diff.theor/Diff.spread): Open при уходе величины
-    ниже половины разности (Diff.eff.position - Sel.profit) / 2, Close —
-    выше половины суммы (Diff.eff.position + Sel.profit) / 2; иначе None
-    (Waiting)."""
+    ниже (Diff.eff.position - Sel.profit / 2), Close — выше
+    (Diff.eff.position + Sel.profit / 2); иначе None (Waiting)."""
     mode = active_mode(app)
     if mode == 'Auto':
         signal = auto_signal_mode()
@@ -2688,12 +2691,16 @@ def auto_signal_value(theor_enabled, spread_enabled):
 def auto_signal_mode():
     """Режим для Auto по реальной Diff.eff.position и Sel.profit.
 
-    Пороги — половина зон вокруг Diff.eff.position (положение портфеля):
+    Пороги симметричны относительно Diff.eff.position (положение портфеля) —
+    по половине Sel.profit в каждую сторону (переключение на середине профита):
       Open  — если величина Diff.theor/Diff.spread с включённой галкой
               Th/Sp рядом с Profit open стала МЕНЬШЕ
-              (Diff.eff.position - Sel.profit) / 2;
+              (Diff.eff.position - Sel.profit / 2);
       Close — если величина с включённой галкой Th/Sp рядом с Profit close
-              стала БОЛЬШЕ (Diff.eff.position + Sel.profit) / 2.
+              стала БОЛЬШЕ (Diff.eff.position + Sel.profit / 2).
+    Зона Waiting [P - Sel/2, P + Sel/2] всегда отцентрована на P и имеет
+    ширину Sel.profit (расстояния до обоих порогов равны Sel/2 и не зависят
+    от P — в отличие от прежней формулы (P ± Sel.profit) / 2).
     Для режима берётся одна величина (см. auto_signal_value): при обеих
     включённых галках — наибольшая по абсолютному значению. Отключённая
     галка исключает свою величину из проверки своего режима.
@@ -2703,8 +2710,8 @@ def auto_signal_mode():
     котировок) — пороги вычислить нельзя, движок ждёт (None)."""
     if diff_position_current is None:
         return None
-    open_threshold = (diff_position_current - select_profit) / 2
-    close_threshold = (diff_position_current + select_profit) / 2
+    open_threshold = diff_position_current - select_profit / 2
+    close_threshold = diff_position_current + select_profit / 2
     open_value = auto_signal_value(theor_flag_open, spread_flag_open)
     close_value = auto_signal_value(theor_flag_close, spread_flag_close)
     if open_value is not None and open_value < open_threshold:
@@ -2898,7 +2905,7 @@ def set_mode(app, mode):
         if engine is not None:
             engine.cleanup()    # выходим из торговли — снимаем активные заявки
         app.add_message('Auto: Waiting — Diff.theor/Diff.spread в промежуточной '
-                        'зоне ((Diff.eff.position ± Sel.profit) / 2), движок ждёт')
+                        'зоне (Diff.eff.position ± Sel.profit / 2), движок ждёт')
         return
     # В Auto число циклов не сбрасываем: возврат в Open из Close/Waiting
     # должен сохранять последнее состояние, выбранное оператором/сигналом.
@@ -3340,7 +3347,7 @@ class App:
             # было, повторяем на каждом предрасчёте до успешного применения
             if install_initial_profits(self, values):
                 preview_targets(self, verbose=False)  # таргеты по новым Profit
-        # Динамическая запись исходных данных для Spidometr_01.py
+        # Динамическая запись исходных данных для индикатора
         write_quoter_json()
         self.root.after(2000, self._schedule_preview)
 

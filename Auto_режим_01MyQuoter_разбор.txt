@@ -1,0 +1,274 @@
+Логика работы 01MyQuoter.py в режиме Auto
+
+Изучил файл целиком (3504 строки). Ниже — подробное последовательное описание логики режима Auto с указанием функций и строк, а в конце — разбор вероятных проблем, способных нарушить бесконечный цикл.
+
+================================================================
+1. Предусловия: что происходит ещё до нажатия «Старт»
+================================================================
+
+1.1. Фоновый опрос GUI каждые 2 секунды
+
+App._schedule_preview() (стр. 3331–3345) заведён в __init__ и работает всегда, независимо от движка:
+
+    check_auto_signal(self)          # применить режим по сигналу Auto
+    if not running and dataname_sell and dataname_buy:
+        apply_reversal_preset(self)  # предустановка Profit противоположного режима
+        values = preview_targets(self, verbose=False)
+        if install_initial_profits(self, values):
+            preview_targets(self, verbose=False)
+    write_quoter_json()
+    self.root.after(2000, self._schedule_preview)
+
+То есть даже до Старта, пока радиокнопка Auto включена, check_auto_signal раз в 2 с может переключать applied_mode.
+
+1.2. Включение радиокнопки Auto
+
+on_mode_change() (стр. 2942–2949):
+
+    radio_mode = app.mode_var.get()      # 'Auto'
+    set_mode(app, effective_mode(app))
+
+effective_mode (стр. 2519–2532) в Auto вызывает auto_signal_mode() (стр. 2688–2714):
+
+    if diff_position_current is None:
+        return None
+    open_threshold  = (diff_position_current - select_profit) / 2
+    close_threshold = (diff_position_current + select_profit) / 2
+    open_value  = auto_signal_value(theor_flag_open,  spread_flag_open)
+    close_value = auto_signal_value(theor_flag_close, spread_flag_close)
+    if open_value  is not None and open_value  < open_threshold:  return False   # Open
+    if close_value is not None and close_value > close_threshold: return True    # Close
+    return None   # Waiting
+
+auto_signal_value (стр. 2667–2685) с учётом галок Th/Sp:
+- галка Th включает diff_theor_current, галка Sp — auto_spread_value() (текущий Diff.spread, при «заражении» — последнее валидное);
+- одна включённая величина — берётся она; обе — берётся max(values, key=abs).
+
+Если сигнал дал None — set_mode(app, None) (стр. 2895–2902): applied_mode=None, метка «Waiting», если движок уже есть — engine.cleanup() (снять заявки). Если Open/Close — set_mode ставит активные Profit/флаги, при необходимости swap_legs, обнуляет счётчик.
+
+На этом этапе engine ещё None (движок не создан), поэтому set_mode не трогает ноги/заявки.
+
+================================================================
+2. Нажатие «Старт»
+================================================================
+
+App.start_quoter() (стр. 3419–3439):
+
+1. Читает все спинбоксы в глобальные переменные: selected_profit для open/close, toggle_theor для флагов, timeout, indent, basket, lot_count, limit_gm.
+2. engine = QuoterEngine(build_legs()) — новый движок; self.counter = trade_counter (продолжение счётчика).
+3. Запускает поток engine.run.
+
+Важно: applied_mode на этот момент уже мог быть выставлен фоновым check_auto_signal (или остался от прошлого сеанса).
+
+================================================================
+3. Внешний цикл движка run() (стр. 2028–2094)
+================================================================
+
+    running = True
+    set_led('yellow'); set_status('Running')
+    if not self.wait_session(): self.finish(); return
+    set_trading_mode_label(effective_mode(None) or 'Waiting')
+    while running:
+        if auto_waiting():                          # (A) промежуточная зона
+            self.wait_signal(); continue
+        if active_mode(None)=='Auto' and applied_mode is None:   # (B) сигнал есть, GUI не применил
+            self.refresh_signal_values(); self.refresh_targets_panel(); sleep(0.2); continue
+        if self.counter >= lot_count:               # (C) циклы исчерпаны
+            if active_mode(None)!='Auto': break
+            self.idle_auto(); continue
+        done = self.run_pair()                      # (D) торговая пара
+        if not running: break
+        if not done: continue
+        self.counter += 1; trade_counter = self.counter
+        ... 'Пара N... исполнена'
+        tightened = tighten_auto_profit(self.last_pair_profit, self.last_pair_mode)
+        if tightened: ... 'Поджатие таргет-цен: Profit ...'
+        sleep(timeout)
+
+Разбор веток:
+
+- (A) auto_waiting() — Auto и auto_signal_mode() is None (промежуточная зона) → wait_signal() (стр. 1798–1832). Заявки снимаются, движок ждёт, не завершаясь.
+- (B) — режим ещё не применён GUI (опрос раз в 2 с), торговать ногами прошлого режима нельзя → освежаем значения и ждём.
+- (C) — счётчик достиг lot_count: в ручном режиме — выход (finish), в Auto — idle_auto().
+- (D) — run_pair() отрабатывает одну пару.
+
+Ключевое отличие от линейной схемы: движок никогда не завершается в Auto сам — он либо торгует, либо ждёт (Waiting / idle / применение режима).
+
+================================================================
+4. Фаза 1 — run_pair() (стр. 2101–2158)
+================================================================
+
+1. Обнуляет учёт обеих ног (order_id, order_ids, price_old, qty_placed, logged), сбрасывает last_pair_profit/mode.
+2. Цикл while running:
+   - auto_waiting() → cleanup() + wait_signal() + return False (уход в Waiting);
+   - нет торговой сессии → cleanup(), пауза, continue;
+   - compute_targets() (стр. 1893–1943) → таргет-цены, diff_theor_current, diff_select;
+   - emit_panel(tg) (стр. 2257) → панель GUI, плюс effective_position_diff() обновляет diff_position_current;
+   - maintain_leg('sell'/'buy') — реквот лимитных заявок;
+   - внутренний цикл опроса исполнений каждые poll_step=0.1 с:
+     - обе ноги набрали qty → return True;
+     - хоть одна исполнилась → return self.run_balance(qty).
+
+maintain_leg (стр. 1945–1981): проверка исполнения до отмены; заявка вне спреда — снять; смена цены — переквот; приём «потерянной» активной заявки только со своим client_order_id.
+
+_requote (стр. 1983–2008): объём = qty − уже исполнено, с проверкой gm_blocks_order; при GM > limit_gm запрещены заявки, увеличивающие |позицию|.
+
+================================================================
+5. Фаза 2 — run_balance() (стр. 2160–2255)
+================================================================
+
+Встречная заявка на разницу исполненных лотов по sec.target — встречной стороне стакана другой ноги (покупка по ask, продажа по bid), переквот вслед за стаканом. Та же проверка auto_waiting() в начале итерации: уход в Waiting → cleanup() + wait_signal() + return False.
+
+При return False из любой фазы внешний цикл делает continue — ждёт сигнал, не завершаясь.
+
+================================================================
+6. Поджатие Profit после успешной пары
+================================================================
+
+В run() после done=True:
+
+    tightened = tighten_auto_profit(self.last_pair_profit, self.last_pair_mode)
+
+tighten_auto_profit (стр. 1697–1718) — только в Auto:
+- режим Open и expected_profit_open > фактический Profit пары → expected_profit_open = profit (и активный expected_profit);
+- режим Close и expected_profit_close < фактический Profit → expected_profit_close = profit.
+
+Новое значение уходит в GUI через msg_queue.put(('profit', ...)) → _poll_messages ставит его в спинбокс.
+
+================================================================
+7. Исчерпание числа циклов — idle_auto() (стр. 1834–1852)
+================================================================
+
+    while running and self.counter >= lot_count:
+        if auto_waiting():
+            self.wait_signal(); continue
+        if active_mode(None) != 'Auto': return
+        self.refresh_signal_values(); self.refresh_targets_panel(); sleep(1)
+
+Движок жив, заявок нет, ждёт смены сигнала. Когда сигнал сменится, GUI set_mode обнулит engine.counter = 0 → условие цикла станет ложным → возврат в run() → новые пары.
+
+В ручном режиме здесь ветка (C) делает break → finish() (движок завершается).
+
+================================================================
+8. Waiting — wait_signal() (стр. 1798–1832)
+================================================================
+
+1. refresh_signal_values() (стр. 1759–1776): обновляет diff_theor_current, update_diff_spread(...), effective_position_diff() (→ diff_position_current) и JSON. Это критично: в Waiting compute_targets не вызывается, и без этого сигнал застыл бы.
+2. Пока auto_waiting(): цикл раз в секунду освежает значения и панель.
+3. После выхода из зоны — ждёт применения режима GUI:
+
+       while running and active_mode(None)=='Auto' and applied_mode is None and not auto_waiting():
+           sleep(0.1)
+
+   Затем сообщение «Auto: сработало условие — режим …» (по этому префиксу _poll_messages играет звук, стр. 3380–3381).
+
+================================================================
+9. Переворот позиции: set_mode() + swap_legs() (стр. 2873–2939)
+================================================================
+
+При смене сигнала GUI check_auto_signal (стр. 2952–2967) вызывает set_mode(app, effective_mode(app)). Порядок операций:
+
+1. Если mode == applied_mode — выход (no-op).
+2. mode is None → Waiting (см. п.1.2).
+3. expected_profit, theor_flag, spread_flag — из набора режима.
+4. В Auto lot_count не пересчитывается (auto_applied), в ручном — Close по default_lot_count_close(), Open = 1.
+5. Перестановка ног: Close и not legs_swapped → swap_legs; Open и legs_swapped → обратно.
+6. trade_counter = 0; engine.counter = 0; msg_queue.put(('counter', 0)).
+7. engine.cleanup() (снять заявки), engine.legs = build_legs().
+8. applied_mode = mode — публикуется последним (флаг готовности для wait_signal).
+9. apply_reversal_preset(app) — пересчёт Profit противоположного режима.
+
+swap_legs (стр. 2826–2856) меняет dataname_sell/buy, тип опциона в радиокнопках, значения комбобоксов, вызывает on_instrument_changed (сброс счётчика), update_option_pos_labels, preview_targets.
+
+Авто-установка Profit в Auto при перевороте обеспечивается apply_reversal_preset (стр. 2616–2658): в режиме Open задаёт expected_profit_close = max(Diff.eff.position + Sel.profit, Diff.theor, Diff.spread); в Close — expected_profit_open = min(Diff.eff.position − Sel.profit, Diff.theor, Diff.spread). Вызывается из set_mode, _refresh_eff_position, _poll_messages (panel) и _schedule_preview.
+
+profit_bounds (стр. 2546–2569) формирует границы и для install_initial_profits (стр. 2572–2613) — стартовые Profit после выбора ног (срабатывает один раз по флагу initial_profit_pending, который ставится в True только в selected_sell/selected_buy, т.е. при ручной смене инструмента, стр. 2353/2373).
+
+================================================================
+10. Полный бесконечный цикл Auto (сводно)
+================================================================
+
+    включение Auto (radio) → on_mode_change → set_mode(effective_mode)
+          │
+          ▼
+    Старт → engine.run → wait_session → внешний while running
+          │
+          ├─ Waiting ──► wait_signal (обновляет Diff.*, ждёт сработки)
+          │
+          ├─ сигнал Open/Close → GUI set_mode: swap_legs, counter=0,
+          │     apply_reversal_preset (Profit противоположного режима)
+          │
+          ├─ run_pair: обе заявки → первая исполнена → run_balance: sec.target
+          │     → пара исполнена → counter++ → tighten_auto_profit
+          │
+          ├─ counter < lot_count → снова run_pair (та же сторона)
+          │
+          └─ counter >= lot_count → idle_auto (ждём смены сигнала)
+                → смена сигнала → set_mode → counter=0 → снова run_pair
+
+Так пары идут блоками по lot_count, а переворот (Open↔Close со свапом ног и пересчётом Profit) инициируется сигналом Auto — замыкая цикл навсегда.
+
+================================================================
+11. Вероятные проблемы кода, нарушающие логику бесконечного цикла
+================================================================
+
+11.1. Сигнал навсегда зависает в Waiting
+
+1. Обе галки Th и Sp выключены → auto_signal_value вернёт None для обоих режимов → auto_signal_mode() = None → вечный Waiting. Движок никогда не сработает, пока оператор не включит хотя бы одну галку.
+2. diff_position_current is None (стр. 2704) → сразу None. Возникает, когда effective_position_diff() вернул None (нет eff_sell/eff_buy: например, theoretical_iv вернул 0 при отсутствии котировок и данных Alor). Движок застрянет в Waiting, даже если Diff.theor/Diff.spread «кричат» о перевороте.
+
+11.2. Асимметричные пороги из-за деления на 2
+
+open_threshold = (P − Sel)/2, close_threshold = (P + Sel)/2. Расстояния от P = Diff.eff.position до порогов не равны:
+- вниз: P − (P − Sel)/2 = (P + Sel)/2;
+- вверх: (P + Sel)/2 − P = (Sel − P)/2.
+
+При P ≠ 0 зона Waiting несимметрична, и при знаке, противоположном Sel, условие Close может стать почти недостижимым (или наоборот). В прошлой правке правило формулировалось без деления на 2 (меньше (P − Sel), больше (P + Sel)) — деление изменило геометрию сигнала. Стоит проверить, намеренно ли это.
+
+11.3. Выбор одной величины max(…, key=abs) вместо «любой»
+
+auto_signal_value при двух включённых галках берёт величину с наибольшим |значением|, а не проверяет «любую из». Если Diff.theor и Diff.spread имеют разные знаки, «наибольшая по модулю» может маскировать срабатывание противоположного знака. Формулировка задачи («если значения … станут меньше/больше») ближе к проверке «любой/обеих», чем к одному представителю.
+
+11.4. Дребезг переворотов
+
+set_mode меняет ноги, что меняет Diff.eff.position (eff_iv и порядок diff_iv привязаны к страйку/серии, а позиции ног — к тому, кто sell/buy). Сигнал может мгновенно откатиться назад → повторный swap_legs и cleanup. Дебаунса у set_mode нет (звук гасится AUTO_SIGNAL_MIN_INTERVAL, а переключение — нет). Возможна серия быстрых свапов и отмен заявок.
+
+11.5. Рассинхрон applied_mode и реального сигнала
+
+check_auto_signal опрашивает сигнал раз в 2 с. Между сменой сигнала и применением режима движок может успеть начать пару «старыми» ногами (ветка B защищает только при applied_mode is None, но не когда applied_mode устарел). Особенно опасно сразу после Старта: applied_mode мог остаться от прошлого сеанса, не соответствуя текущему сигналу.
+
+11.6. Исключение в GUI-цепочке ломает фоновые обновления
+
+_schedule_preview перезаводит таймер self.root.after(2000, …) последней строкой. Если check_auto_signal → set_mode → swap_legs/build_legs бросит исключение (например, dataname.split('.')[1] → IndexError, или build_legs → ValueError при отсутствии options_data), таймер не перезаведётся — фоновый опрос и предрасчёты прекратятся навсегда, а Auto перестанет переключаться.
+
+11.7. Кросс-поточная работа с engine.legs и отменой заявок
+
+set_mode выполняется в потоке GUI и делает engine.cleanup() (сетевые отмены) и engine.legs = build_legs(), тогда как поток движка параллельно читает self.legs в run_pair/run_balance и выставляет заявки. Гонка может привести к отмене/выставлению заявки не той ноги или к работе с частично заменённым словарём ног. Явной блокировки нет.
+
+11.8. tighten_auto_profit и apply_reversal_preset работают с одними и теми же Profit
+
+tighten опускает Profit текущего режима до фактического, apply_reversal_preset заново пересчитывает Profit противоположного режима. Оба мутируют expected_profit_open/close из разных потоков (движок и GUI). Итоговое значение Profit, которым будут котироваться таргеты, зависит от порядка вызовов — возможны «плавающие» пороги и неожиданные цены.
+
+11.9. Застревание run_pair без котировок
+
+Если compute_targets() стабильно возвращает None (нет ask/bid по одной из ног), run_pair не выходит и не инкрементит счётчик — внутренний while running крутится с sleep(poll_step), но пара никогда не завершается, counter не растёт, idle_auto не достигается. Прогресса нет (не крэш, но «стояние»).
+
+11.10. lot_count в Auto не пересчитывается
+
+В Auto lot_count сохраняется как задал оператор. Если оператор поставил большое число (или lot_count оказался большим из прошлого ручного Close), Open откроет много пар подряд, прежде чем уйти в idle_auto. Это не ошибка как таковая, но поведение «блоками по N» может расходиться с ожиданием «одна пара — один переворот».
+
+11.11. initial_profit_pending не сбрасывается при перевороте в Auto
+
+Флаг initial_profit_pending ставится только в selected_sell/selected_buy (ручной выбор ноги). При автоматическом swap_legs он не взводится — стартовые Profit в Auto задаются исключительно apply_reversal_preset. Если apply_reversal_preset не сработает (например, diff_pos is None из-за отсутствия реальной позиции по обеим ногам, real_pos=False), Profit противоположного режима останется старым — таргеты при перевороте могут оказаться вне рынка.
+
+11.12. Дублирование состояния между GUI и движком
+
+diff_theor_current, diff_position_current, diff_spread_current/last_valid пишутся и из GUI-потока (_schedule_preview → preview_targets/effective_position_diff), и из потока движка (compute_targets, refresh_signal_values). Взаимное перезатирание может дать расхождение сигнала в момент проверки. Отдельного «владельца» этих величин нет.
+
+================================================================
+Итог
+================================================================
+
+Бесконечный цикл держится на трёх опорах: (1) сигнал auto_signal_mode не должен возвращать None дольше, чем нужно для Waiting; (2) set_mode должен надёжно применять режим и пересобирать ноги; (3) движок не должен завершаться сам. Наиболее вероятные «ломатели» — 11.1 (обе галки off / нет Diff.eff.position), 11.5–11.7 (рассинхрон и гонка потоков GUI↔движок), 11.2–11.3 (геометрия порогов и выбор величины), 11.9 (нет котировок). Рекомендую в первую очередь: добавить дебаунс/проверку валидности сигнала перед set_mode, защитить _schedule_preview от исключений (перезаводить таймер в finally), синхронизировать доступ к engine.legs и пересмотреть деление порогов на 2.
+
+Если хотите, могу подготовить конкретные патчи по любому из пунктов (например, try/finally вокруг _schedule_preview и защиту от «обеих галок off» в auto_signal_mode).
