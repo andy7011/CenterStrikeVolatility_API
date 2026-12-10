@@ -70,7 +70,10 @@ class SkewScale(tk.Canvas):
 
     # ---------- Обновление данных ----------
     def apply_config(self, cfg):
-        """Принимает словарь конфига, пересчитывает производные величины."""
+        """Принимает словарь конфига и сохраняет исходные значения.
+        Производные величины (границы шкалы, зоны, отметки) не хранятся,
+        а пересчитываются в _recompute() при каждой отрисовке — поэтому
+        границы min/max всегда соответствуют последним значениям."""
         self.mode = cfg["MODE_TRADE"]
         self.profit_open = cfg["PROFIT_OPEN"]
         self.profit_close = cfg["PROFIT_CLOSE"]
@@ -84,33 +87,56 @@ class SkewScale(tk.Canvas):
         # (но отображается на шкале как обычно).
         self.theor_flag = bool(cfg.get("THEOR_FLAG", True))
         self.spread_flag = bool(cfg.get("SPREAD_FLAG", True))
+        self._draw()
 
-        # Границы рабочей зоны вокруг центра Diff.eff.position:
-        #   красная зона заканчивается в Diff_POSITION - Sel.profit,
-        #   зелёная начинается в Diff_POSITION + Sel.profit.
-        # Минимальное значение шкалы — min(Profit open, границы зоны и Th/Sp)
-        # с запасом +10%; максимальное — max(Profit close, границы зоны и Th/Sp)
-        # с запасом +10%. Шкала симметрична, поэтому 0 остаётся физически
-        # в центре шкалы.
+    def _recompute(self):
+        """Пересчитывает производные величины из текущих значений:
+        границы шкалы, зоны и отметки. Вызывается при каждой отрисовке,
+        поэтому любое изменение значений сразу отражается на границах.
+
+        Границы рабочей зоны вокруг центра Diff.eff.position:
+          красная зона заканчивается в Diff_POSITION - Sel.profit,
+          зелёная начинается в Diff_POSITION + Sel.profit.
+        Границы шкалы берутся по всем отображаемым величинам (включая
+        Diff.spread и границы рабочей зоны), и наружу от полученных границ
+        добавляется запас 10% от размаха шкалы:
+          lo = min(Profit open, Profit close, Diff.position, Diff.theor,
+                   Diff.spread,
+                   Diff.position - Sel.profit, Diff.position + Sel.profit)
+          hi = max(тех же величин)
+          margin = (hi - lo) * 0.10
+          min = lo - margin,  max = hi + margin
+        Запас добавляется именно наружу (в минус — левее, в плюс — правее),
+        поэтому все отметки гарантированно попадают в границы шкалы."""
         zone_low = self.diff_position - self.sel_profit
         zone_high = self.diff_position + self.sel_profit
-        low = min(self.profit_open, zone_low, self.diff_theor, self.diff_spread)
-        high = max(self.profit_close, zone_high, self.diff_theor, self.diff_spread)
-
-        self.scale_half = round(max(abs(low), abs(high)) * 1.10, 2)
-        if self.scale_half < 1e-9:
-            self.scale_half = 1.0
-        self.scale_min = -self.scale_half
-        self.scale_max = self.scale_half
+        candidates = (
+            self.profit_open,
+            self.profit_close,
+            self.diff_position,
+            self.diff_theor,
+            self.diff_spread,
+            self.diff_position - self.sel_profit,
+            self.diff_position + self.sel_profit,
+        )
+        lo, hi = min(candidates), max(candidates)
+        # Запас 10% от размаха; при вырожденной шкале (все значения равны)
+        # берём фиксированный ненулевой запас, чтобы не делить на ноль.
+        margin = (hi - lo) * 0.10 if hi - lo > 1e-9 else 1.0
+        self.scale_min = round(lo - margin, 2)
+        self.scale_max = round(hi + margin, 2)
+        # Защита от вырожденной шкалы (все величины равны 0): даём ненулевой
+        # размах, чтобы не делить на ноль при расчёте координат.
+        if self.scale_max - self.scale_min < 1e-9:
+            self.scale_min, self.scale_max = -1.0, 1.0
 
         self.zones = [
-            (self.scale_min, self.diff_position - self.sel_profit, "#f44336"),
-            (self.diff_position - self.sel_profit,
-             self.diff_position + self.sel_profit,                "#ffeb3b"),
-            (self.diff_position + self.sel_profit, self.scale_max, "#4caf50"),
+            (self.scale_min, zone_low, "#f44336"),
+            (zone_low, zone_high,      "#ffeb3b"),
+            (zone_high, self.scale_max, "#4caf50"),
         ]
         # Отметки: (значение, название, значение-строка, тип).
-        #   edge   — границы шкалы (0 и края);
+        #   edge   — ноль на шкале;
         #   profit — Profit open / Profit close;
         #   pos    — Diff.eff.position (центр рабочей зоны);
         #   var    — Th/Sp (Diff.theor / Diff.spread).
@@ -120,9 +146,10 @@ class SkewScale(tk.Canvas):
             (self.diff_spread,   "Sp",    self.fmt_val(self.diff_spread), "var"),
             (self.diff_position, "Pos",   self.fmt_val(self.diff_position), "pos"),
             (self.profit_close,  "Close", self.fmt_val(self.profit_close), "profit"),
-            (0.0,                "",      "0",                            "edge"),
         ]
-        self._draw()
+        # Ноль показываем только если он попадает в границы шкалы.
+        if self.scale_min <= 0.0 <= self.scale_max:
+            self.key_points.append((0.0, "", "0", "edge"))
 
     @staticmethod
     def fmt_val(v):
@@ -183,6 +210,10 @@ class SkewScale(tk.Canvas):
         if w < 120 or h < 80:
             return
         self.delete("all")
+
+        # Производные величины (границы min/max, зоны, отметки) считаем
+        # заново при каждой отрисовке — из последних значений.
+        self._recompute()
 
         x0, x1 = 14, w - 14
         cy = h * 0.5

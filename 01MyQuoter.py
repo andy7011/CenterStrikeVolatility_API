@@ -1290,7 +1290,17 @@ def session_trades(ticker, cutoff):
 
 
 def theoretical_iv(dataname):
-    """IV теоретической цены отсутствующей в портфеле ноги."""
+    """IV теоретической цены отсутствующей в портфеле ноги.
+
+    Сначала берём биржевую implied_volatility из потока Финам
+    (_on_new_quotes): она приходит всегда и не зависит от стакана, тогда как
+    leg_market требует обе стороны ask и bid и при пустой стороне возвращает
+    None. Затем — IV из leg_market (теоретическая цена через Ньютон), и лишь
+    в последнюю очередь — снапшот volatility из справки Алор."""
+    ticker = options_data.get(dataname, {}).get('ticker')
+    q = new_quotes.get(ticker) if ticker else None
+    if q and q.get('implied_volatility') and q['implied_volatility'] > 0:
+        return float(q['implied_volatility'])
     try:
         m = leg_market(dataname)
         if m is not None and m[4] and m[4] > 0:
@@ -1395,8 +1405,9 @@ def _lots_details(lots):
 def effective_iv_safe(dataname, pos):
     """Эффективная IV ноги по FIFO оставшихся лотов.
 
-    - позиция отсутствует -> последняя валидная eff_iv (кратко) или IV
-      теоретической цены;
+    - позиция отсутствует -> актуальная IV (theoretical_iv: биржевая
+      implied_volatility из потока Финам, затем теоретическая цена, затем
+      снапшот Алор); кэш — только если актуальной IV нет;
     - есть позиция -> клиринговый лот (Qвх, IVкл) + сделки текущей сессии;
       сделки закрывают самые старые лоты, остаток открывает новый лот;
       eff_iv = средневзвешенная IV оставшихся лотов.
@@ -1404,12 +1415,17 @@ def effective_iv_safe(dataname, pos):
     if not dataname or dataname not in options_data:
         return 0.0
     if not pos:
+        # Отсутствующая позиция: всегда берём актуальную IV без задержки —
+        # иначе ещё EFF_IV_ZERO_TTL секунд отдавалась бы IV закрытой позиции.
+        iv = theoretical_iv(dataname)
+        if iv and iv > 0:
+            _note_eff_source(dataname, 'theoretical (no position)', f', Q={pos:g}')
+            return iv
         cached = _cached_eff_iv(dataname)
         if cached is not None:
             _note_eff_source(dataname, 'cached (Q=0)', f', IV={cached:.2f}')
             return cached
-        _note_eff_source(dataname, 'theoretical (no position)', f', Q={pos:g}')
-        return theoretical_iv(dataname)
+        return iv
 
     ticker = dataname.split('.')[1]
     settle_date, settle_price = settlement_info(ticker)
