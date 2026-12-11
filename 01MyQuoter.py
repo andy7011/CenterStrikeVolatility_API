@@ -131,6 +131,12 @@ expected_profit_open = -3.0   # профит режима Open, п.п. вола�
 expected_profit_close = -1.0  # профит режима Close, п.п. волатильности
 expected_profit = expected_profit_open  # активный профит (по радиокнопке Open/Close)
 select_profit = 1.0     # Sel.profit: значение из Spinbox рядом с базовым активом
+# Мёртвая зона Sel.profit: значения |Sel.profit| < SEL_PROFIT_DEADZONE не
+# применяются — притягиваются к границе. При Sel.profit около нуля зона Waiting
+# (Diff.eff.position ± Sel/2) схлопывается и сигнал Auto начинает дребезжать;
+# запрет близких к нулю значений убирает эту причину. Стандартный tk.Spinbox
+# не поддерживает разрывный диапазон from_/to, поэтому проверка — в обработчике.
+SEL_PROFIT_DEADZONE = 0.2
 lot_count = 1           # число циклов пар
 limit_gm = 50.0         # лимит гарантийного обеспечения (GM), %: при превышении
                         # запрещены заявки, увеличивающие абсолютную позицию по опционам
@@ -168,6 +174,17 @@ diff_position_current = None  # актуальный Diff.eff.position (для �
 legs_swapped = False  # True — опционы продажи/покупки переставлены местами (режим Close)
 applied_mode = None   # фактически применённый режим ('Open'/'Close'), None — ещё не применялся
 initial_profit_pending = False  # True — после смены ног нужно задать стартовые Profit open/close
+last_manual_mode = 'Open'  # последний ручной режим ('Open'/'Close') — для возврата из Auto
+_auto_flags_warned = False  # True — уже предупреждали о выключенных галках в Auto
+# --- возврат Profit в рынок в Auto (ограничение времени поджатия) ---
+# Поджатие таргет-цен (tighten_auto_profit) уводит Profit за рынок при развороте.
+# Возврат Profit к рыночному значению Th/Sp (см. follow_auto_profit) срабатывает,
+# если после последней успешной сделки прошло больше PROFIT_REVERT_NO_TRADE_SEC
+# ИЛИ после последней заявки внутри спреда — больше PROFIT_REVERT_NO_QUOTE_SEC.
+PROFIT_REVERT_NO_TRADE_SEC = 60.0   # нет успешной сделки дольше — вернуть Profit в рынок
+PROFIT_REVERT_NO_QUOTE_SEC = 30.0   # нет заявки в спреде дольше — вернуть Profit в рынок
+_last_trade_time = monotonic()           # monotonic() последней успешной пары (сделки)
+_last_in_spread_quote_time = monotonic()  # monotonic() последней заявки внутри спреда
 
 # --- данные ---
 expiration_dates = []
@@ -1718,14 +1735,18 @@ def tighten_auto_profit(profit, mode=None):
     опускается до фактического Profit сделки, если текущий Profit open выше,
     а Profit close поднимается до него, если текущий Profit close ниже.
     Так котировщик выставляет заявки по лучшим ценам. mode — режим, в котором
-    котировалась пара (снимок на момент расчёта таргетов). Возвращает
-    ('Open'|'Close', новое значение) или None, если изменений нет."""
+    котировалась пара (снимок на момент расчёта таргетов). Результат
+    ограничивается жёсткой границей P ∓ Sel (clamp_profit), поэтому Profit
+    open не уйдёт выше P - Sel, а Profit close — ниже P + Sel (Profit остаётся
+    снаружи запрещённой зоны [P - Sel, P + Sel]).
+    Возвращает ('Open'|'Close', новое значение) или None, если изменений нет."""
     global expected_profit, expected_profit_open, expected_profit_close
     if mode is None:
         mode = applied_mode
     if profit is None or active_mode(None) != 'Auto' or mode is None:
         return None
     profit = max(-20.0, min(20.0, round(profit, 2)))
+    profit = round(clamp_profit(mode, profit), 2)
     if mode == 'Open' and expected_profit_open > profit:
         expected_profit_open = profit
         expected_profit = profit          # активный Profit режима Open
@@ -1841,14 +1862,14 @@ class QuoterEngine:
             return
         # Ждём, пока GUI (check_auto_signal -> set_mode) применит режим:
         # пересоберёт ноги и обнулит счётчик, иначе движок начнёт торговлю
-        # ногами и счётчиком прошлого режима (GUI опрашивает сигнал раз в 2 сек).
-        # Если сигнал успел вернуться в Waiting — выходим: run() снова вызовет
-        # wait_signal, и движок продолжит ждать, а не начнёт пару вслепую.
-        while running and active_mode(None) == 'Auto' and applied_mode is None \
-                and not auto_waiting():
+        # ногами и счётчиком прошлого режима (GUI опрашивает сигнал раз в 2 сек
+        # + дебаунс). Если сигнал успел вернуться в Waiting — выходим: run()
+        # снова вызовет wait_signal, и движок продолжит ждать, а не начнёт
+        # пару вслепую.
+        while running and not auto_waiting() and auto_mode_pending():
             sleep(0.1)
         if running and active_mode(None) == 'Auto' and not auto_waiting() \
-                and applied_mode is not None:
+                and not auto_mode_pending():
             self.say(f'Auto: сработало условие — режим {applied_mode}')
 
     def idle_auto(self):
@@ -1923,6 +1944,23 @@ class QuoterEngine:
         diff_spread, frozen = update_diff_spread(m_sell, dataname_sell,
                                                  m_buy, dataname_buy,
                                                  self.legs)
+        # Разница теоретических IV: из IV «дальней» ноги вычитается IV «ближней»
+        # (больше страйк; при равных страйках — старше серия). Считается до
+        # оффсетов: нужна следящему за рынком Profit (follow_auto_profit).
+        diff_theor = diff_iv(theor_iv_sell, theor_iv_buy, dataname_sell, dataname_buy)
+        global diff_theor_current
+        diff_theor_current = diff_theor   # для авто-переключения Open/Close в Auto
+        # Auto: Profit действующего режима следует за рыночным значением Th/Sp.
+        # Поджатие применяется сразу, возврат в рынок при развороте — по
+        # таймауту и с ограничением порогом P ∓ Sel.profit (см. follow_auto_profit).
+        # Порог clamp считается от актуальной Diff.eff.position — освежаем её.
+        effective_position_diff()
+        reverted = follow_auto_profit(diff_theor, diff_spread)
+        if reverted is not None:
+            rev_mode, rev_value = reverted
+            msg_queue.put(('profit', (rev_mode, rev_value)))
+            self.say(f'Profit {rev_mode} -> {rev_value:.2f} (следование за рынком)')
+        write_quoter_json()   # обновить файл индикатора
         # Продажа котируется от ask покупаемой ноги, покупка — от bid продаваемой
         off_sell = initial_offset(dataname_sell, dataname_buy, 'sell', self.legs,
                                   diff_spread=diff_spread)
@@ -1937,13 +1975,6 @@ class QuoterEngine:
         sell_leg, buy_leg = self.legs['sell'], self.legs['buy']
         Ss, Ks, Ts, _ = get_option_data_for_calc_price(dataname_sell)
         Sb, Kb, Tb, _ = get_option_data_for_calc_price(dataname_buy)
-        # Разница теоретических IV: из IV «дальней» ноги вычитается IV «ближней»
-        # (больше страйк; при равных страйках — старше серия)
-        diff_theor = diff_iv(theor_iv_sell, theor_iv_buy, dataname_sell, dataname_buy)
-        global diff_theor_current
-        diff_theor_current = diff_theor   # для авто-переключения Open/Close в Auto
-        write_quoter_json()   # обновить файл индикатора
-        # Diff.spread посчитан выше (до смещений) — здесь только Diff.select.
         # Diff.select: реально применяемый профит; независимые галки:
         # Th добавляет в выборку Diff.theor, Sp — Diff.spread (при заражении —
         # последнее валидное); в Open берётся наименьшее из включённых
@@ -2023,6 +2054,10 @@ class QuoterEngine:
         leg['order_ids'].append(new_id)
         leg['price_old'] = limit_price
         leg['qty_placed'] = need
+        # Заявка выставлена внутри спреда (maintain_leg проверил цену против
+        # market_ref до вызова) — фиксируем время для возврата Profit в рынок
+        global _last_in_spread_quote_time
+        _last_in_spread_quote_time = monotonic()
         self.set_led('lightgreen')
         self.say(f"Заявка {leg_name.upper()} {leg['symbol']}: {limit_price} x{need}")
         return new_id
@@ -2066,11 +2101,11 @@ class QuoterEngine:
                 if auto_waiting():
                     self.wait_signal()
                     continue
-                if active_mode(None) == 'Auto' and applied_mode is None:
+                if auto_mode_pending():
                     # Сигнал сработал, но GUI ещё не применил режим (опрос раз
-                    # в 2 сек): торговать ногами прошлого режима нельзя.
-                    # Значения освежаем, чтобы сработка/возврат в Waiting
-                    # не потерялись, если GUI задержится.
+                    # в 2 сек + дебаунс): торговать ногами прошлого режима
+                    # нельзя. Значения освежаем, чтобы сработка/возврат в
+                    # Waiting не потерялись, если GUI задержится.
                     self.refresh_signal_values()
                     self.refresh_targets_panel()   # цели следуют за котировками
                     sleep(0.2)
@@ -2096,6 +2131,9 @@ class QuoterEngine:
                 trade_counter = self.counter
                 msg_queue.put(('counter', self.counter))
                 self.say(f'Пара N{self.counter} из {lot_count} исполнена')
+                # Успешная пара: отметка времени для таймаута возврата Profit
+                global _last_trade_time
+                _last_trade_time = monotonic()
                 # Поджатие таргет-цен (только Auto): следующая пара должна
                 # котироваться по Profit последней успешной сделки
                 tightened = tighten_auto_profit(self.last_pair_profit,
@@ -2268,6 +2306,9 @@ class QuoterEngine:
                 lag_leg['order_ids'].append(new_id)
                 lag_leg['price_old'] = limit_price
                 lag_leg['qty_placed'] = need
+                # Встречная заявка по sec.target — внутри спреда, фиксируем время
+                global _last_in_spread_quote_time
+                _last_in_spread_quote_time = monotonic()
                 self.set_led('lightgreen')
                 self.say(f"Встречная заявка {lag.upper()} {lag_leg['symbol']}: "
                          f"{limit_price} x{need} (sec.target)")
@@ -2609,6 +2650,9 @@ def install_initial_profits(app, values=None):
     if bounds is None:
         return False
     new_open, new_close = bounds
+    # Жёсткая граница P ∓ Sel: стартовые Profit не выходят за неё
+    new_open = round(clamp_profit('Open', new_open), 2)
+    new_close = round(clamp_profit('Close', new_close), 2)
     expected_profit_open = new_open
     expected_profit_close = new_close
     app.spinbox_profit_open_var.set(f'{new_open:.2f}')
@@ -2656,7 +2700,7 @@ def apply_reversal_preset(app, diff_pos=None, real_pos=False):
         return
     open_value, close_value = bounds
     if mode == 'Open':
-        value = close_value
+        value = round(clamp_profit('Close', close_value), 2)
         if abs(expected_profit_close - value) < 0.005:
             return
         expected_profit_close = value
@@ -2666,7 +2710,7 @@ def apply_reversal_preset(app, diff_pos=None, real_pos=False):
                         f'{select_profit:.1f}, Diff.theor, Diff.spread) = '
                         f'{value:.2f}')
     else:
-        value = open_value
+        value = round(clamp_profit('Open', open_value), 2)
         if abs(expected_profit_open - value) < 0.005:
             return
         expected_profit_open = value
@@ -2743,6 +2787,180 @@ def auto_waiting():
     return active_mode(None) == 'Auto' and auto_signal_mode() is None
 
 
+def auto_flags_ok():
+    """True — Auto разрешён: хотя бы одна галка Th/Sp включена в КАЖДОМ наборе
+    (Open и Close). Если в каком-то наборе обе галки выключены, соответствующий
+    режим не сработает никогда (auto_signal_value вернёт None) — сигнал Auto
+    застрянет в Waiting. Такой набор запрещён."""
+    return (bool(theor_flag_open) or bool(spread_flag_open)) and \
+           (bool(theor_flag_close) or bool(spread_flag_close))
+
+
+def auto_mode_pending():
+    """True — режим Auto, сигнал уже сработал (Open/Close), но GUI ещё не
+    применил его (applied_mode отличается от сигнала). Движку нельзя торговать
+    ногами прошлого режима, поэтому он ждёт применения.
+
+    С учётом дебаунса смена режима приходит с задержкой, поэтому эта проверка
+    важнее прежней (applied_mode is None): сигнал может успеть смениться с
+    Close на Open, пока applied_mode всё ещё равен 'Close'."""
+    if active_mode(None) != 'Auto':
+        return False
+    signal = auto_signal_mode()
+    if signal is None:
+        return False   # Waiting обрабатывается отдельно (auto_waiting)
+    target = 'Open' if not signal else 'Close'
+    return applied_mode != target
+
+
+def auto_market_profit(mode, diff_theor=None, diff_spread=None):
+    """Рыночное значение Profit для режима: Open — минимум из ВКЛЮЧЁННЫХ
+    галками Th/Sp величин, Close — максимум (условие наличия галки).
+    None, если ни одна включённая величина недоступна."""
+    if mode == 'Open':
+        theor, spread = theor_flag_open, spread_flag_open
+    elif mode == 'Close':
+        theor, spread = theor_flag_close, spread_flag_close
+    else:
+        return None
+    values = []
+    if theor and diff_theor is not None:
+        values.append(diff_theor)
+    if spread:
+        d = diff_spread if diff_spread is not None else diff_spread_last_valid
+        if d is not None:
+            values.append(d)
+    if not values:
+        return None
+    return min(values) if mode == 'Open' else max(values)
+
+
+def auto_profit_clamp(mode):
+    """Граница Profit: Open — P - Sel.profit, Close — P + Sel.profit (граница
+    запрещённой зоны; Profit держится снаружи неё). None, если
+    Diff.eff.position недоступна (границу вычислить нельзя)."""
+    if diff_position_current is None:
+        return None
+    if mode == 'Open':
+        return diff_position_current - select_profit
+    return diff_position_current + select_profit
+
+
+def clamp_profit(mode, value):
+    """Жёсткий инвариант Profit (только Auto): Profit open не выше P - Sel.profit,
+    Profit close не ниже P + Sel.profit — Profit остаётся СНАРУЖИ запрещённой
+    зоны [P - Sel, P + Sel], на стороне, противоположной рынку (Th/Sp). Именно
+    эта сторона не даёт Profit «сползти» внутрь зоны вслед за Th/Sp.
+    Вне Auto и при неизвестной Diff.eff.position значение не меняется.
+    Применяется ВСЕМИ писателями Profit (tighten_auto_profit, profit_bounds/
+    preset, follow_auto_profit, selected_profit, reclamp_profits)."""
+    if mode not in ('Open', 'Close') or active_mode(None) != 'Auto':
+        return value
+    boundary = auto_profit_clamp(mode)
+    if boundary is None:
+        return value
+    return min(value, boundary) if mode == 'Open' else max(value, boundary)
+
+
+def profit_within_bound(mode, value):
+    """True — Profit не нарушает границу P ∓ Sel (только Auto; вне Auto и при
+    неизвестной Diff.eff.position — всегда True). Open: значение не выше
+    P - Sel, Close: не ниже P + Sel (Profit снаружи запрещённой зоны)."""
+    if mode not in ('Open', 'Close') or active_mode(None) != 'Auto':
+        return True
+    boundary = auto_profit_clamp(mode)
+    if boundary is None:
+        return True
+    return value <= boundary if mode == 'Open' else value >= boundary
+
+
+def reclamp_profits(app=None):
+    """Пересчитать границы P ∓ Sel и подтянуть Profit open/close к ним.
+
+    Вызывается при изменении Sel.profit в процессе котирования: границы
+    зависят от Sel (Open: P - Sel, Close: P + Sel), поэтому смена Sel двигает
+    их, и уже сохранённые Profit могли оказаться вне новых границ. Оба режима
+    приводятся к новым границам немедленно (не дожидаясь follow_auto_profit),
+    чтобы таргет-цены оставались в рынке. Вне Auto ничего не меняет.
+    Возвращает список изменений [(mode, новое значение), ...]."""
+    global expected_profit, expected_profit_open, expected_profit_close
+    if active_mode(None) != 'Auto':
+        return []
+    changed = []
+    for mode, attr in (('Open', 'expected_profit_open'),
+                       ('Close', 'expected_profit_close')):
+        current = globals()[attr]
+        fixed = round(clamp_profit(mode, current), 2)
+        if abs(fixed - current) < 0.005:
+            continue
+        globals()[attr] = fixed
+        if mode == applied_mode:
+            expected_profit = fixed
+        changed.append((mode, fixed))
+        if app is not None:
+            var = (app.spinbox_profit_open_var if mode == 'Open'
+                   else app.spinbox_profit_close_var)
+            var.set(f'{fixed:.2f}')
+            app.add_message(f'Sel.profit изменён — граница P ∓ Sel сдвинулась: '
+                            f'Profit {mode} → {fixed:.2f}')
+    return changed
+
+
+def auto_profit_revert_due(now=None):
+    """True — пора возвращать Profit в рынок: прошло больше
+    PROFIT_REVERT_NO_TRADE_SEC после последней успешной сделки ИЛИ больше
+    PROFIT_REVERT_NO_QUOTE_SEC после последней заявки внутри спреда."""
+    now = monotonic() if now is None else now
+    return (now - _last_trade_time > PROFIT_REVERT_NO_TRADE_SEC) or \
+           (now - _last_in_spread_quote_time > PROFIT_REVERT_NO_QUOTE_SEC)
+
+
+def follow_auto_profit(diff_theor=None, diff_spread=None, now=None):
+    """Auto: Profit действующего режима следует за рыночным значением Th/Sp.
+
+    Двустороннее следование (в процессе котирования):
+      * улучшение (движение в нашу сторону, т.е. поджатие) — применяется сразу;
+      * ухудшение (разворот рынка, цель вне спреда) — только по таймауту
+        возврата (auto_profit_revert_due: 60 с без сделки или 30 с без заявки
+        в спреде).
+    Граница P ∓ Sel — жёсткий инвариант: если текущий Profit её нарушает
+    (его туда мог столкнуть tighten_auto_profit или preset), возврат к границе
+    применяется СРАЗУ, не дожидаясь таймаута.
+    Возврат ограничен порогом auto_profit_clamp (P - Sel для Open, P + Sel для
+    Close). Возвращает (mode, новое значение) или None, если изменений нет."""
+    global expected_profit, expected_profit_open, expected_profit_close
+    mode = applied_mode
+    if active_mode(None) != 'Auto' or mode not in ('Open', 'Close'):
+        return None
+    current = expected_profit_open if mode == 'Open' else expected_profit_close
+    # Нарушение границы — исправляем немедленно, независимо от рынка и таймаута
+    if not profit_within_bound(mode, current):
+        fixed = round(clamp_profit(mode, current), 2)
+        if mode == 'Open':
+            expected_profit_open = fixed
+        else:
+            expected_profit_close = fixed
+        expected_profit = fixed
+        return mode, fixed
+    m = auto_market_profit(mode, diff_theor, diff_spread)
+    if m is None:
+        return None
+    target = round(clamp_profit(mode, m), 2)
+    target = max(-20.0, min(20.0, target))
+    if abs(target - current) < 0.005:
+        return None
+    # Open: улучшение = ниже; Close: улучшение = выше
+    improvement = (target < current) if mode == 'Open' else (target > current)
+    if not improvement and not auto_profit_revert_due(now):
+        return None   # разворот, но таймаут возврата ещё не истёк
+    if mode == 'Open':
+        expected_profit_open = target
+    else:
+        expected_profit_close = target
+    expected_profit = target
+    return mode, target
+
+
 def selected_profit(app, var=None, rewrite=True):
     """Применить значение из поля Профит (Open или Close): записывает в
     expected_profit_open / expected_profit_close; если редактируется поле
@@ -2763,6 +2981,13 @@ def selected_profit(app, var=None, rewrite=True):
         value = float(text)
         if -20.0 <= value <= 20.0:
             value = round(value, 2)
+            # В Auto граница P ∓ Sel — жёсткий инвариант: ручной ввод тоже
+            # ограничивается (Open не выше P - Sel, Close не ниже P + Sel)
+            clamped = round(clamp_profit('Open' if is_open else 'Close', value), 2)
+            if clamped != value:
+                app.add_message(f'Профит {"Open" if is_open else "Close"}: значение '
+                                f'{value:.2f} ограничено границей P ∓ Sel → {clamped:.2f}')
+                value = clamped
             if is_open:
                 expected_profit_open = value
             else:
@@ -2954,6 +3179,10 @@ def set_mode(app, mode):
         engine.legs = build_legs()
     # Публикуем режим последним: до этой строки движок ждёт в wait_signal
     applied_mode = mode
+    # Новая торговая задача — таймеры возврата Profit в рынок считаем заново
+    global _last_trade_time, _last_in_spread_quote_time
+    _last_trade_time = monotonic()
+    _last_in_spread_quote_time = monotonic()
     set_trading_mode_label(mode)
     app.add_message(f'Режим: {mode} | Профит: {expected_profit:g} | '
                     f'Theor: {theor_flag} | Spread: {spread_flag}')
@@ -2966,9 +3195,24 @@ def on_mode_change(app):
     """Переключение радиокнопки режима Open/Close/Auto: запоминает выбор
     для движка и применяет действующий режим (в Auto — по сигналу
     Diff.eff.position/Sel.profit с учётом галок Th/Sp, включая Waiting
-    в промежуточной зоне)."""
-    global radio_mode
-    radio_mode = app.mode_var.get()
+    в промежуточной зоне). Переход в Auto запрещён, если хотя бы в одном
+    наборе (Open или Close) обе галки Th/Sp выключены: сигнал такого набора
+    не сработает, и Auto застрянет в Waiting. В ручных режимах движок
+    работает по Profit open/close независимо от галок."""
+    global radio_mode, last_manual_mode
+    mode = app.mode_var.get()
+    if mode == 'Auto' and not auto_flags_ok():
+        # Возвращаем радиокнопку в последний ручной режим — Auto не применяем
+        app.mode_var.set(last_manual_mode)
+        radio_mode = last_manual_mode
+        app.add_message('Auto запрещён: в наборе Open или Close обе галки Th/Sp '
+                        'выключены — включите хотя бы одну галку (Th или Sp) '
+                        'в каждом наборе')
+        set_mode(app, last_manual_mode)
+        return
+    radio_mode = mode
+    if mode in ('Open', 'Close'):
+        last_manual_mode = mode
     set_mode(app, effective_mode(app))
 
 
@@ -2980,18 +3224,34 @@ def check_auto_signal(app):
     Раньше здесь applied_mode сбрасывался в None каждые 2 секунды — из-за
     этого effective_profit получал mode=None и возвращал сырой Профит,
     правило max/min (Close/Open) в движке не работало, хотя предрасчёт
-    (по radio_mode) показывал корректный Diff.select."""
-    global radio_mode
+    (по radio_mode) показывал корректный Diff.select.
+
+    Если галки выключили УЖЕ в Auto (переключение сюда было разрешено),
+    Auto не сбрасываем: движок остаётся в Waiting. Пишем предупреждение
+    один раз, чтобы оператор понимал причину стоянки."""
+    global radio_mode, _auto_flags_warned
     mode = active_mode(app)
     if mode != 'Auto':
         set_mode(app, mode)
         return
     radio_mode = 'Auto'
+    if not auto_flags_ok():
+        if not _auto_flags_warned:
+            _auto_flags_warned = True
+            app.add_message('Auto: в наборе Open или Close обе галки Th/Sp '
+                            'выключены — сигнал не сработает, движок в Waiting. '
+                            'Включите хотя бы одну галку (Th или Sp) в каждом наборе')
+    else:
+        _auto_flags_warned = False
     set_mode(app, effective_mode(app))
 
 
 def selected_select_profit(app):
-    """Применить значение Sel.profit из поля рядом с базовым активом."""
+    """Применить значение Sel.profit из поля рядом с базовым активом.
+    Значения в мёртвой зоне |Sel.profit| < SEL_PROFIT_DEADZONE недопустимы:
+    притягиваются к ближайшей границе (±SEL_PROFIT_DEADZONE), чтобы зона
+    Waiting не схлопывалась и сигнал Auto не дребезжал у нуля. Ноль и близкие
+    к нему значения притягиваются к +SEL_PROFIT_DEADZONE."""
     global select_profit
     text = app.spinbox_select_profit_var.get().strip().replace(',', '.')
     try:
@@ -2999,9 +3259,18 @@ def selected_select_profit(app):
     except ValueError:
         return
     if -20.0 <= value <= 20.0:
+        if -SEL_PROFIT_DEADZONE < value < SEL_PROFIT_DEADZONE:
+            # Мёртвая зона: притягиваем к границе по знаку (0 -> +DEADZONE)
+            value = SEL_PROFIT_DEADZONE if value >= 0 else -SEL_PROFIT_DEADZONE
+            app.add_message(f'Sel.profit в мёртвой зоне — притянут к границе '
+                            f'{value:+.1f} (допустимо |Sel.profit| ≥ '
+                            f'{SEL_PROFIT_DEADZONE:g})')
         select_profit = round(value, 1)
         app.spinbox_select_profit_var.set(f'{select_profit:.1f}')
         app.add_message(f'Sel.profit: {select_profit:.1f}')
+        # Sel.profit двигает границы P ∓ Sel — подтягиваем Profit open/close
+        # к новым границам немедленно (в Auto), затем обновляем предустановку
+        reclamp_profits(app)
         # Sel.profit участвует в предустановке переворота — обновляем сразу
         apply_reversal_preset(app)
         write_quoter_json()   # сразу обновить Sel.profit в файле индикатора
@@ -3352,20 +3621,31 @@ class App:
         self._schedule_preview()
 
     def _schedule_preview(self):
-        check_auto_signal(self)  # режим Auto: переключение по сигналу
-        # (Diff.eff.position и Sel.profit против включённых галками Diff.theor/Diff.spread)
-        if not running and dataname_sell and dataname_buy:
-            # Предустановка переворота: в ручном режиме и Auto на стоянке
-            # панель движка не обновляется, поэтому пересчитываем здесь
-            apply_reversal_preset(self)
-            values = preview_targets(self, verbose=False)
-            # Стартовые Profit после выбора обеих ног: если данных ещё не
-            # было, повторяем на каждом предрасчёте до успешного применения
-            if install_initial_profits(self, values):
-                preview_targets(self, verbose=False)  # таргеты по новым Profit
-        # Динамическая запись исходных данных для индикатора
-        write_quoter_json()
-        self.root.after(2000, self._schedule_preview)
+        # Тело обёрнуто в try/except/finally: любое исключение внутри
+        # (check_auto_signal -> set_mode -> build_legs/swap_legs и т.п.) не
+        # должно обрывать цепочку фоновых обновлений. Таймер перезаводим
+        # ВСЕГДА, в finally, иначе Auto перестанет переключаться, а движок
+        # навсегда зависнет в ветке ожидания применения режима.
+        try:
+            check_auto_signal(self)  # режим Auto: переключение по сигналу
+            # (Diff.eff.position и Sel.profit против включённых галками Diff.theor/Diff.spread)
+            if not running and dataname_sell and dataname_buy:
+                # Предустановка переворота: в ручном режиме и Auto на стоянке
+                # панель движка не обновляется, поэтому пересчитываем здесь
+                apply_reversal_preset(self)
+                values = preview_targets(self, verbose=False)
+                # Стартовые Profit после выбора обеих ног: если данных ещё не
+                # было, повторяем на каждом предрасчёте до успешного применения
+                if install_initial_profits(self, values):
+                    preview_targets(self, verbose=False)  # таргеты по новым Profit
+            # Динамическая запись исходных данных для индикатора
+            write_quoter_json()
+        except Exception as e:
+            logger.error(f'Ошибка фонового обновления (_schedule_preview): {e}')
+            logger.error(traceback.format_exc())
+        finally:
+            # Таймер перезаводим всегда — даже после исключения
+            self.root.after(2000, self._schedule_preview)
 
     def add_message(self, text):
         msg_queue.put(('msg', str(text)))
@@ -3392,52 +3672,65 @@ class App:
             self.root.after(TRADES_REFRESH_MS, self._refresh_csv)
 
     def _poll_messages(self):
-        while True:
-            try:
-                kind, value = msg_queue.get_nowait()
-            except Empty:
-                break
-            if kind == 'msg':
-                self.message_text.insert('end', value + '\n')
-                self.message_text.see('end')
-                if str(value).startswith(AUTO_SIGNAL_PREFIX):
-                    play_auto_signal()
-                elif str(value).startswith(PAIR_SIGNAL_PREFIX):
-                    play_pair_signal()
-            elif kind == 'led':
-                self.led_label.config(bg=value)
-            elif kind == 'status':
-                self.status_label.config(text=f'Status: {value}')
-            elif kind == 'counter':
-                self.counter_label.config(text=f'Пар исполнено: {value}')
-            elif kind == 'mode':
-                self.mode_label.config(text=f'Режим: {value}')
-            elif kind == 'profit':
-                # Поджатие таргет-цен в Auto: показать новое значение Profit
-                profit_mode, profit_value = value
-                (self.spinbox_profit_open_var if profit_mode == 'Open'
-                 else self.spinbox_profit_close_var).set(f'{profit_value:.2f}')
-            elif kind == 'refresh_eff':
-                self._refresh_eff_position()
-            elif kind == 'panel':
-                self.target_label_sell.config(text=value['sell'])
-                self.target_label_buy.config(text=value['buy'])
-                dp = value.get('diff_pos')
-                self.difference_pos_label.config(
-                    text='Diff.eff.position, % : ' + (f'{dp:.2f}' if dp is not None else '—'))
-                self.difference_theor_label.config(
-                    text=f'Diff.theor, % : {value["diff_theor"]:.2f}')
-                ds = value.get('diff_spread')
-                self.difference_spread_label.config(
-                    text='Diff.spread, % : ' + (f'{ds:.2f}' if ds is not None else '—')
-                    + (' (заморожен)' if value.get('diff_spread_frozen') else ''))
-                # Предустановка переворота: Profit противоположного режима
-                # пересчитывается по свежей Diff.eff.position
-                apply_reversal_preset(self, value.get('diff_pos'),
-                                      value.get('pos_real', False))
-                # Стартовые Profit после смены ног (если ещё не применились)
-                install_initial_profits(self, value)
-        self.root.after(100, self._poll_messages)
+        # Обработку каждого сообщения оборачиваем отдельно: битый снимок
+        # панели не должен уносить весь цикл. Таймер перезаводим в finally —
+        # иначе обновление GUI (и предустановка Profit из 'panel') оборвётся
+        # навсегда после первого исключения.
+        try:
+            while True:
+                try:
+                    kind, value = msg_queue.get_nowait()
+                except Empty:
+                    break
+                try:
+                    self._handle_message(kind, value)
+                except Exception as e:
+                    logger.error(f'Ошибка обработки сообщения GUI ({kind}): {e}')
+                    logger.error(traceback.format_exc())
+        finally:
+            self.root.after(100, self._poll_messages)
+
+    def _handle_message(self, kind, value):
+        if kind == 'msg':
+            self.message_text.insert('end', value + '\n')
+            self.message_text.see('end')
+            if str(value).startswith(AUTO_SIGNAL_PREFIX):
+                play_auto_signal()
+            elif str(value).startswith(PAIR_SIGNAL_PREFIX):
+                play_pair_signal()
+        elif kind == 'led':
+            self.led_label.config(bg=value)
+        elif kind == 'status':
+            self.status_label.config(text=f'Status: {value}')
+        elif kind == 'counter':
+            self.counter_label.config(text=f'Пар исполнено: {value}')
+        elif kind == 'mode':
+            self.mode_label.config(text=f'Режим: {value}')
+        elif kind == 'profit':
+            # Поджатие таргет-цен в Auto: показать новое значение Profit
+            profit_mode, profit_value = value
+            (self.spinbox_profit_open_var if profit_mode == 'Open'
+             else self.spinbox_profit_close_var).set(f'{profit_value:.2f}')
+        elif kind == 'refresh_eff':
+            self._refresh_eff_position()
+        elif kind == 'panel':
+            self.target_label_sell.config(text=value['sell'])
+            self.target_label_buy.config(text=value['buy'])
+            dp = value.get('diff_pos')
+            self.difference_pos_label.config(
+                text='Diff.eff.position, % : ' + (f'{dp:.2f}' if dp is not None else '—'))
+            self.difference_theor_label.config(
+                text=f'Diff.theor, % : {value["diff_theor"]:.2f}')
+            ds = value.get('diff_spread')
+            self.difference_spread_label.config(
+                text='Diff.spread, % : ' + (f'{ds:.2f}' if ds is not None else '—')
+                + (' (заморожен)' if value.get('diff_spread_frozen') else ''))
+            # Предустановка переворота: Profit противоположного режима
+            # пересчитывается по свежей Diff.eff.position
+            apply_reversal_preset(self, value.get('diff_pos'),
+                                  value.get('pos_real', False))
+            # Стартовые Profit после смены ног (если ещё не применились)
+            install_initial_profits(self, value)
 
     def start_quoter(self):
         global engine
@@ -3451,11 +3744,21 @@ class App:
         selected_profit(self, self.spinbox_profit_close_var, rewrite=False)
         toggle_theor(self, self.theor_var_open)
         toggle_theor(self, self.theor_var_close)
+        # Проверка Auto — ПОСЛЕ синхронизации флагов с галками GUI
+        if active_mode(self) == 'Auto' and not auto_flags_ok():
+            self.add_message('Старт в Auto запрещён: в наборе Open или Close обе '
+                             'галки Th/Sp выключены — включите хотя бы одну галку '
+                             '(Th или Sp) в каждом наборе')
+            return
         selected_timeout(self)
         selected_indent(self)
         selected_basket_size(self)
         selected_lot_count(self)
         selected_limit_gm(self)
+        # Старт — новая торговая задача: таймеры возврата Profit в рынок заново
+        global _last_trade_time, _last_in_spread_quote_time
+        _last_trade_time = monotonic()
+        _last_in_spread_quote_time = monotonic()
         engine = QuoterEngine(build_legs())
         self.quoter_thread = Thread(target=engine.run, name='QuoterThread', daemon=True)
         self.quoter_thread.start()

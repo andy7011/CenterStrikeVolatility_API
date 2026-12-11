@@ -1,11 +1,11 @@
 {
-    "PROFIT_OPEN": -3.39,
-    "PROFIT_CLOSE": -1.12,
-    "DIFF_POSITION": -2.39,
-    "DIFF_THEOR": -2.12,
-    "DIFF_SPREAD": -0.4,
-    "SEL_PROFIT": 1.0,
+    "PROFIT_OPEN": -1.85,
+    "PROFIT_CLOSE": 1.26,
+    "DIFF_POSITION": 0.15,
+    "DIFF_THEOR": 1.26,
+    "DIFF_SPREAD": 0.77,
+    "SEL_PROFIT": 2.0,
     "MODE_TRADE": "Close",
-    "THEOR_FLAG": false,
+    "THEOR_FLAG": true,
     "SPREAD_FLAG": true
 }
